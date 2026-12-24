@@ -3,5 +3,10 @@ uvicorn[standard]
 python-jose[cryptography]
 SQLAlchemy
 psycopg2-binary
+bcrypt
+cryptography
 pandas
 openpyxl
+python-multipart
+google-genai
+pillow

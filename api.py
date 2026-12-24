@@ -1,14 +1,14 @@
+import json
 import os
 import shutil
-from fastapi import FastAPI, File, UploadFile, Depends, HTTPException, status
+from fastapi import FastAPI, File, Form, UploadFile, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
-from typing import Dict
 
-from .database import init_db, SessionLocal
-from .models import RawFile, ProcessedFile, JobLog
-from .myntra_matching import MyntraMatcher
+from database import init_db, SessionLocal
+from models import RawFile, ProcessedFile, JobLog
+from myntra_matching import MyntraMatcher
 
 app = FastAPI(title="Excel Matcher API")
 
@@ -48,10 +48,17 @@ def startup_event():
 @app.post("/process", summary="Upload raw Excel and run matcher")
 async def process_excel(
     raw_file: UploadFile = File(...),
-    info: Dict = {},
+    info: str = Form("{}"),
     user: dict = Depends(get_current_user),
     db: SessionLocal = Depends(get_db),
 ):
+    try:
+        info_data = json.loads(info)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="info must be valid JSON") from exc
+    if not isinstance(info_data, dict):
+        raise HTTPException(status_code=422, detail="info must be a JSON object")
+
     # Save uploaded file
     upload_path = os.path.join("uploads", raw_file.filename)
     with open(upload_path, "wb") as buffer:
@@ -73,8 +80,7 @@ async def process_excel(
 
     try:
         matcher = MyntraMatcher(name="API")
-        # The matcher expects a dict for info; the endpoint receives a JSON body but FastAPI will parse query params.
-        matcher.matching(upload_path, output_path, info)
+        matcher.matching(upload_path, output_path, info_data)
     except ValueError as ve:
         # Missing column error expected
         job_log.status = "error"
