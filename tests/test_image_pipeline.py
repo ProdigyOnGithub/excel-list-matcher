@@ -16,6 +16,7 @@ from workflow.image_pipeline import (
     ImageGenerator,
     ImageHost,
     ImgBBImageHost,
+    LocalDiskImageHost,
     NanoBananaAngleGenerator,
     SKUImageGenerationService,
 )
@@ -250,3 +251,23 @@ def test_marketplace_uploader_factory_and_schemas():
 
     with pytest.raises(ValueError, match="Missing required myntra credentials"):
         myntra.validate_credentials({"merchant_id": "m1"})
+
+
+def test_local_disk_host_and_process_image(tmp_path):
+    source_path = tmp_path / "shoe.png"
+    Image.new("RGB", (16, 16), color=(0, 255, 180)).save(source_path)
+
+    generator = FakeImageGenerator()
+    host = LocalDiskImageHost(output_dir=tmp_path / "out")
+    pipeline = ImageGenerationPipeline(generator=generator, host=host)
+
+    results = pipeline.process_image(
+        source_image=source_path,
+        angles=["three_quarter", "top_down"],
+        num_images=2,
+        filename_prefix="shoe",
+    )
+
+    assert set(results.keys()) == {"three_quarter", "top_down"}
+    for saved_path in results.values():
+        assert (tmp_path / "out" / saved_path.split("\\")[-1].split("/")[-1]).is_file()

@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy import create_engine, func, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from config import get_config
 from workflow.database.interface import DatabaseInterface
 from workflow.database.orm_models import (
     Base,
@@ -48,12 +49,14 @@ class PostgresDatabase(DatabaseInterface):
         self,
         database_url: Optional[str] = None,
         encryption_key: Optional[str] = None,
-        bcrypt_rounds: int = 12,
+        bcrypt_rounds: Optional[int] = None,
         pool_pre_ping: bool = True,
         engine: Optional[Any] = None,
         session_factory: Optional[Callable[[], Session]] = None,
     ) -> None:
-        raw_url = (database_url or os.getenv("DATABASE_URL") or "").strip()
+        # `config` has already loaded `.env` at import time; reading with env_file=None preserves env overrides.
+        cfg = get_config(env_file=None)
+        raw_url = (database_url if database_url is not None else cfg.resolved_database_url).strip()
         if engine is None and session_factory is None:
             if not raw_url:
                 raise ValueError(
@@ -84,7 +87,7 @@ class PostgresDatabase(DatabaseInterface):
             )
 
         resolved_enc_key = (
-            encryption_key or os.getenv("CREDENTIALS_ENCRYPTION_KEY") or ""
+            encryption_key if encryption_key is not None else cfg.credentials_encryption_key
         ).strip()
         if not resolved_enc_key:
             raise ValueError(
@@ -92,7 +95,7 @@ class PostgresDatabase(DatabaseInterface):
             )
 
         self._fernet = Fernet(resolved_enc_key.encode("utf-8"))
-        self.bcrypt_rounds = bcrypt_rounds
+        self.bcrypt_rounds = bcrypt_rounds if bcrypt_rounds is not None else cfg.bcrypt_rounds
 
     @classmethod
     def _normalize_postgres_url(cls, url: str) -> str:

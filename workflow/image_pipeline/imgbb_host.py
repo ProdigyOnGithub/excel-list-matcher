@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from config import get_config
 from workflow.image_pipeline.host_interface import ImageHost
 from workflow.schemas import ImageInput
 
@@ -22,16 +23,17 @@ class ImgBBImageHost(ImageHost):
     def __init__(
         self,
         api_key: Optional[str] = None,
-        timeout: int = 30,
+        timeout: Optional[int] = None,
         endpoint: str = DEFAULT_ENDPOINT,
     ) -> None:
-        resolved_key = (api_key or os.getenv("IMGBB_API_KEY") or "").strip()
+        cfg = get_config(env_file=None)
+        resolved_key = (api_key if api_key is not None else cfg.imgbb_api_key).strip()
         if not resolved_key:
             raise ValueError(
                 "Missing ImgBB API key. Pass `api_key` or set the IMGBB_API_KEY environment variable."
             )
         self.api_key = resolved_key
-        self.timeout = timeout
+        self.timeout = timeout if timeout is not None else cfg.imgbb_timeout
         self.endpoint = endpoint
 
     @staticmethod

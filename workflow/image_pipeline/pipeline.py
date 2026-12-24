@@ -1,12 +1,14 @@
 """Pipeline that downloads a source URL, generates up to 4 angle images, and hosts them."""
 
 import io
+from pathlib import Path
 import re
 from typing import Dict, List, Optional, Tuple
 import urllib.request
 
 from workflow.image_pipeline.generator_interface import ImageGenerator
 from workflow.image_pipeline.host_interface import ImageHost
+from workflow.schemas import ImageInput
 
 
 class ImageGenerationPipeline:
@@ -121,3 +123,50 @@ class ImageGenerationPipeline:
 
         self._cache[cache_key] = dict(hosted_urls)
         return hosted_urls
+
+    def process_image(
+        self,
+        source_image: ImageInput,
+        angles: Optional[List[str]] = None,
+        num_images: Optional[int] = None,
+        product_context: Optional[str] = None,
+        filename_prefix: str = "product",
+        aspect_ratio: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """
+        Generate up to 4 angles from any supported `ImageInput` (URL, local path, bytes, PIL Image),
+        host/save each generated image via `ImageHost`, and return `{angle: location}`.
+        """
+        if isinstance(source_image, str) and source_image.strip().startswith(("http://", "https://")):
+            return self.process_image_url(
+                source_url=source_image,
+                angles=angles,
+                num_images=num_images,
+                product_context=product_context,
+                filename_prefix=filename_prefix,
+                aspect_ratio=aspect_ratio,
+            )
+
+        target_angles = self.resolve_target_angles(
+            angles=angles,
+            num_images=num_images,
+            fallback_angles=self.default_angles,
+        )
+        if not target_angles:
+            return {}
+
+        generated_images = self.generator.generate_multiple_angles(
+            source_image=source_image,
+            angles=target_angles,
+            product_context=product_context,
+            aspect_ratio=aspect_ratio,
+        )
+
+        hosted_locations: Dict[str, str] = {}
+        for angle, image_obj in generated_images.items():
+            safe_angle = re.sub(r"[^a-zA-Z0-9_-]+", "_", angle.strip().lower()).strip("_") or "angle"
+            hosted_locations[angle] = self.host.upload_image(
+                image_obj,
+                filename=f"{filename_prefix}_{safe_angle}.png",
+            )
+        return hosted_locations

@@ -15,6 +15,7 @@ import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 import urllib.request
 
+from config import get_config
 from workflow.image_pipeline.generator_interface import ImageGenerator
 from workflow.schemas import ImageInput
 
@@ -26,9 +27,10 @@ class NanoBananaAngleGenerator(ImageGenerator):
     """Generates consistent multi-angle product images from a single reference image."""
 
     MODEL_ALIASES: Dict[str, str] = {
-        "nano-banana-pro": "gemini-3-pro-image-preview",
+        "nano-banana-pro": "gemini-3-pro-image",
         "nano-banana-2": "gemini-3.1-flash-image",
         "nano-banana-2.1": "gemini-nano-banana-2.1",
+        "nano-banana-3": "gemini-nano-banana-3",
         "nano-banana-2-lite": "gemini-3.1-flash-lite-image",
         "nano-banana": "gemini-2.5-flash-image",
     }
@@ -62,10 +64,12 @@ class NanoBananaAngleGenerator(ImageGenerator):
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model: str = "nano-banana-pro",
+        model: Optional[str] = None,
         client: Optional[Any] = None,
     ) -> None:
-        self.model = self.MODEL_ALIASES.get(model, model)
+        cfg = get_config(env_file=None)
+        selected_model = model or cfg.nano_banana_model
+        self.model = self.MODEL_ALIASES.get(selected_model, selected_model)
 
         if client is not None:
             self._custom_client = True
@@ -73,7 +77,7 @@ class NanoBananaAngleGenerator(ImageGenerator):
             return
 
         self._custom_client = False
-        resolved_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        resolved_key = (api_key if api_key is not None else cfg.gemini_api_key).strip()
         if not resolved_key:
             raise ValueError(
                 "Missing API key. Pass `api_key` or set the GEMINI_API_KEY environment variable."
@@ -237,7 +241,7 @@ def generate_product_angles(
     filename_prefix: str = "product",
     product_context: Optional[str] = None,
     aspect_ratio: Optional[str] = "3:4",
-    model: str = "nano-banana-pro",
+    model: Optional[str] = None,
     api_key: Optional[str] = None,
 ) -> Dict[str, Union["PILImage", str]]:
     """Convenience helper wrapping NanoBananaAngleGenerator."""
