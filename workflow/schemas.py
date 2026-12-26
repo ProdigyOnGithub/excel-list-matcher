@@ -161,13 +161,37 @@ class SKUImageOption:
 
 
 @dataclass
+class StagedAngleImages:
+    """Candidate angle images generated from a processed file awaiting user approval."""
+
+    batch_id: str
+    sku_id: str
+    base_image_column: str
+    base_image_url: str
+    processed_file_path: str = ""
+    processed_file_id: Optional[int] = None
+    requested_angles: List[str] = field(default_factory=list)
+    images: Dict[str, Any] = field(default_factory=dict)
+    preview_paths: Dict[str, str] = field(default_factory=dict)
+    status: str = "pending_approval"  # pending_approval | approved | rejected | expired
+    approved_angles: List[str] = field(default_factory=list)
+    approved: bool = False
+    created_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+
+
+@dataclass
 class SKUImageGenerationResult:
-    """Result of generating and hosting AI angle images for a chosen SKU base image."""
+    """Result of hosting approved AI angle images and updating the final processed file."""
 
     sku_id: str
     base_image_column: str
     base_image_url: str
     generated_urls: Dict[str, str] = field(default_factory=dict)
+    approved_angles: List[str] = field(default_factory=list)
+    updated_template_path: str = ""
+    processed_file_id: Optional[int] = None
+    staged_batch_id: Optional[str] = None
 
 
 @dataclass
@@ -190,6 +214,9 @@ class TemplateRecord:
     user_id: int
     name: str
     schema: TemplateSchema
+    file_hash: str = ""
+    file_size_bytes: int = 0
+    is_deleted: bool = False
     created_at: Optional[datetime] = None
 
 
@@ -218,6 +245,9 @@ class RawFileRecord:
     file_path: str
     columns: List[str] = field(default_factory=list)
     row_count: int = 0
+    file_hash: str = ""
+    file_size_bytes: int = 0
+    is_deleted: bool = False
     uploaded_at: Optional[datetime] = None
 
 
@@ -230,9 +260,14 @@ class ProcessedFileRecord:
     raw_file_id: int
     filename: str
     output_path: str
+    template_id: Optional[int] = None
     mapping_profile_id: Optional[int] = None
     row_count: int = 0
+    file_hash: str = ""
+    file_size_bytes: int = 0
+    is_deleted: bool = False
     created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
 
 @dataclass
@@ -243,10 +278,12 @@ class JobLogRecord:
     user_id: int
     raw_file_id: int
     status: str
+    job_type: str = "excel_mapping"
     message: str = ""
     mapping_profile_id: Optional[int] = None
     processed_file_id: Optional[int] = None
     created_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
 
 
 @dataclass
@@ -289,5 +326,19 @@ class GeneratedSKUImageRecord:
     base_image_column: str
     base_image_url: str
     hosted_urls: Dict[str, str] = field(default_factory=dict)
+    approved_angles: List[str] = field(default_factory=list)
+    updated_template_path: str = ""
+    processed_file_id: Optional[int] = None
     raw_file_id: Optional[int] = None
+    staged_batch_id: Optional[str] = None
     created_at: Optional[datetime] = None
+
+
+@dataclass
+class ProcessedFileLineageRecord:
+    """Complete end-to-end audit lineage for a processed Excel output file."""
+
+    processed_file: ProcessedFileRecord
+    job_logs: List[JobLogRecord] = field(default_factory=list)
+    generated_sku_images: List[GeneratedSKUImageRecord] = field(default_factory=list)
+    marketplace_uploads: List[MarketplaceUploadRecord] = field(default_factory=list)

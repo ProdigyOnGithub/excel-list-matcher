@@ -1,60 +1,72 @@
-"""Pipeline that downloads a source URL, generates up to 4 angle images, and hosts them."""
+"""Pipeline that downloads a source image, generates requested angles (max 4), and hosts only approved ones."""
 
 import io
-from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 import urllib.request
 
 from workflow.image_pipeline.generator_interface import ImageGenerator
 from workflow.image_pipeline.host_interface import ImageHost
 from workflow.schemas import ImageInput
 
+if TYPE_CHECKING:
+    from PIL.Image import Image as PILImage
+
 
 class ImageGenerationPipeline:
-    """Orchestrates downloading a source URL, generating up to 4 angles, and hosting them."""
+    """
+    Two-stage multi-angle image pipeline:
+    1. Generate ONLY the angles the user explicitly requests (1..4, no default fallback).
+    2. Host ONLY the generated images the user selects and approves.
+    """
 
     MAX_IMAGES: int = 4
-    DEFAULT_ANGLES: List[str] = ["side", "back", "detail", "look_shot"]
 
     def __init__(
         self,
         generator: ImageGenerator,
         host: ImageHost,
-        default_angles: Optional[List[str]] = None,
         timeout: int = 30,
     ) -> None:
         self.generator = generator
         self.host = host
-        self.default_angles = (
-            list(default_angles[: self.MAX_IMAGES])
-            if default_angles
-            else list(self.DEFAULT_ANGLES)
-        )
         self.timeout = timeout
         self._cache: Dict[Tuple[str, Tuple[str, ...], Optional[str]], Dict[str, str]] = {}
 
     @classmethod
     def resolve_target_angles(
         cls,
-        angles: Optional[List[str]] = None,
+        angles: List[str],
         num_images: Optional[int] = None,
-        fallback_angles: Optional[List[str]] = None,
     ) -> List[str]:
-        """Resolve requested angle names while enforcing the 4-image-per-product cap."""
-        base = list(angles) if angles is not None else list(fallback_angles or cls.DEFAULT_ANGLES)
+        """Validate and deduplicate explicit user-requested angles, enforcing the cap of 4."""
         deduped: List[str] = []
-        for angle in base:
+        for angle in angles or []:
             cleaned = str(angle).strip()
             if cleaned and cleaned not in deduped:
                 deduped.append(cleaned)
 
-        if num_images is None:
-            limit = cls.MAX_IMAGES
-        else:
-            limit = min(max(int(num_images), 0), cls.MAX_IMAGES)
+        if not deduped:
+            raise ValueError(
+                f"At least one angle must be specified (maximum {cls.MAX_IMAGES})."
+            )
 
-        return deduped[:limit]
+        if num_images is not None:
+            requested = int(num_images)
+            if requested < 1:
+                raise ValueError("num_images must be at least 1.")
+            if requested > cls.MAX_IMAGES:
+                raise ValueError(
+                    f"Cannot request more than {cls.MAX_IMAGES} images per product (got {requested})."
+                )
+            return deduped[:requested]
+
+        if len(deduped) > cls.MAX_IMAGES:
+            raise ValueError(
+                f"Cannot specify more than {cls.MAX_IMAGES} angles per product (got {len(deduped)})."
+            )
+
+        return deduped
 
     def fetch_source_image(self, source_url: str) -> bytes:
         """Download and validate raw image bytes from a provided source URL."""
@@ -79,63 +91,121 @@ class ImageGenerationPipeline:
 
         return data
 
-    def process_image_url(
+    def generate_angles(
         self,
-        source_url: str,
-        angles: Optional[List[str]] = None,
+        source_image: ImageInput,
+        angles: List[str],
         num_images: Optional[int] = None,
         product_context: Optional[str] = None,
-        filename_prefix: str = "product",
         aspect_ratio: Optional[str] = None,
-    ) -> Dict[str, str]:
+    ) -> Dict[str, "PILImage"]:
         """
-        Download `source_url`, generate up to 4 angles via `ImageGenerator`,
-        upload each generated image via `ImageHost`, and return `{angle: hosted_url}`.
+        Stage 1: Generate ONLY the requested angle images in memory without hosting them.
         """
-        clean_url = str(source_url or "").strip()
-        target_angles = self.resolve_target_angles(
-            angles=angles,
-            num_images=num_images,
-            fallback_angles=self.default_angles,
-        )
-        if not clean_url or not target_angles:
-            return {}
+        target_angles = self.resolve_target_angles(angles=angles, num_images=num_images)
 
-        cache_key = (clean_url, tuple(target_angles), aspect_ratio)
-        if cache_key in self._cache:
-            return dict(self._cache[cache_key])
+        resolved_source: ImageInput = source_image
+        if isinstance(source_image, str) and source_image.strip().startswith(("http://", "https://")):
+            resolved_source = self.fetch_source_image(source_image.strip())
 
-        source_bytes = self.fetch_source_image(clean_url)
-        generated_images = self.generator.generate_multiple_angles(
-            source_image=source_bytes,
+        return self.generator.generate_multiple_angles(
+            source_image=resolved_source,
             angles=target_angles,
             product_context=product_context,
             aspect_ratio=aspect_ratio,
         )
 
+    def publish_approved(
+        self,
+        generated_images: Dict[str, "PILImage"],
+        approved_angles: List[str],
+        filename_prefix: str = "product",
+        source_url: Optional[str] = None,
+        aspect_ratio: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """
+        Stage 2: Host ONLY the angles selected and approved by the user, returning `{angle: url}`.
+        """
+        selected: List[str] = []
+        for angle in approved_angles or []:
+            cleaned = str(angle).strip()
+            if cleaned and cleaned not in selected:
+                selected.append(cleaned)
+
+        if not selected:
+            return {}
+
+        missing = [a for a in selected if a not in generated_images]
+        if missing:
+            raise ValueError(
+                f"Approved angle(s) not present in generated images: {', '.join(missing)}"
+            )
+
+        clean_url = str(source_url).strip() if source_url else ""
+        if clean_url:
+            cache_key = (clean_url, tuple(selected), aspect_ratio)
+            if cache_key in self._cache:
+                return dict(self._cache[cache_key])
+
         hosted_urls: Dict[str, str] = {}
-        for angle, image_obj in generated_images.items():
-            safe_angle = re.sub(r"[^a-zA-Z0-9_-]+", "_", angle.strip().lower()).strip("_") or "angle"
+        for angle in selected:
+            safe_angle = re.sub(r"[^a-zA-Z0-9_-]+", "_", angle.lower()).strip("_") or "angle"
             hosted_urls[angle] = self.host.upload_image(
-                image_obj,
+                generated_images[angle],
                 filename=f"{filename_prefix}_{safe_angle}.png",
             )
 
-        self._cache[cache_key] = dict(hosted_urls)
+        if clean_url:
+            self._cache[(clean_url, tuple(selected), aspect_ratio)] = dict(hosted_urls)
+
         return hosted_urls
 
-    def process_image(
+    def process_image_url(
         self,
-        source_image: ImageInput,
-        angles: Optional[List[str]] = None,
+        source_url: str,
+        angles: List[str],
         num_images: Optional[int] = None,
         product_context: Optional[str] = None,
         filename_prefix: str = "product",
         aspect_ratio: Optional[str] = None,
     ) -> Dict[str, str]:
         """
-        Generate up to 4 angles from any supported `ImageInput` (URL, local path, bytes, PIL Image),
-        host/save each generated image via `ImageHost`, and return `{angle: location}`.
+        Convenience one-step method for remote URLs: generates explicit `angles` and hosts all of them.
+        """
+        clean_url = str(source_url or "").strip()
+        if not clean_url:
+            return {}
+        target_angles = self.resolve_target_angles(angles=angles, num_images=num_images)
+
+        cache_key = (clean_url, tuple(target_angles), aspect_ratio)
+        if cache_key in self._cache:
+            return dict(self._cache[cache_key])
+
+        generated = self.generate_angles(
+            source_image=clean_url,
+            angles=target_angles,
+            product_context=product_context,
+            aspect_ratio=aspect_ratio,
+        )
+        return self.publish_approved(
+            generated_images=generated,
+            approved_angles=target_angles,
+            filename_prefix=filename_prefix,
+            source_url=clean_url,
+            aspect_ratio=aspect_ratio,
+        )
+
+    def process_image(
+        self,
+        source_image: ImageInput,
+        angles: List[str],
+        num_images: Optional[int] = None,
+        product_context: Optional[str] = None,
+        filename_prefix: str = "product",
+        aspect_ratio: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """
+        Convenience one-step method for any `ImageInput`: generates explicit `angles` and hosts them.
         """
         if isinstance(source_image, str) and source_image.strip().startswith(("http://", "https://")):
             return self.process_image_url(
@@ -147,26 +217,16 @@ class ImageGenerationPipeline:
                 aspect_ratio=aspect_ratio,
             )
 
-        target_angles = self.resolve_target_angles(
-            angles=angles,
-            num_images=num_images,
-            fallback_angles=self.default_angles,
-        )
-        if not target_angles:
-            return {}
-
-        generated_images = self.generator.generate_multiple_angles(
+        target_angles = self.resolve_target_angles(angles=angles, num_images=num_images)
+        generated = self.generate_angles(
             source_image=source_image,
             angles=target_angles,
             product_context=product_context,
             aspect_ratio=aspect_ratio,
         )
-
-        hosted_locations: Dict[str, str] = {}
-        for angle, image_obj in generated_images.items():
-            safe_angle = re.sub(r"[^a-zA-Z0-9_-]+", "_", angle.strip().lower()).strip("_") or "angle"
-            hosted_locations[angle] = self.host.upload_image(
-                image_obj,
-                filename=f"{filename_prefix}_{safe_angle}.png",
-            )
-        return hosted_locations
+        return self.publish_approved(
+            generated_images=generated,
+            approved_angles=target_angles,
+            filename_prefix=filename_prefix,
+            aspect_ratio=aspect_ratio,
+        )

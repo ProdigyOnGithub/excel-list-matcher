@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -50,6 +51,10 @@ class TemplateModel(Base):
     header_row_index = Column(Integer, nullable=False, default=0)
     category_headers_json = Column(JSONB, nullable=False, default=list)
     target_columns_json = Column(JSONB, nullable=False, default=list)
+    file_hash = Column(String(64), nullable=False, default="")
+    file_size_bytes = Column(BigInteger, nullable=False, default=0)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
@@ -92,6 +97,10 @@ class RawFileModel(Base):
     file_path = Column(String(512), nullable=False)
     columns_json = Column(JSONB, nullable=False, default=list)
     row_count = Column(Integer, nullable=False, default=0)
+    file_hash = Column(String(64), nullable=False, default="")
+    file_size_bytes = Column(BigInteger, nullable=False, default=0)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     uploaded_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
@@ -103,17 +112,25 @@ class ProcessedFileModel(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     raw_file_id = Column(Integer, ForeignKey("raw_files.id"), nullable=False, index=True)
+    template_id = Column(Integer, ForeignKey("templates.id"), nullable=True, index=True)
     mapping_profile_id = Column(
         Integer, ForeignKey("mapping_profiles.id"), nullable=True, index=True
     )
     filename = Column(String(255), nullable=False)
     output_path = Column(String(512), nullable=False)
     row_count = Column(Integer, nullable=False, default=0)
+    file_hash = Column(String(64), nullable=False, default="")
+    file_size_bytes = Column(BigInteger, nullable=False, default=0)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now
+    )
 
 
 class JobLogModel(Base):
-    """Execution audit logs for mapping runs."""
+    """Execution audit logs for mapping runs and enrichment tasks."""
 
     __tablename__ = "job_logs"
 
@@ -126,9 +143,11 @@ class JobLogModel(Base):
     processed_file_id = Column(
         Integer, ForeignKey("processed_files.id"), nullable=True, index=True
     )
+    job_type = Column(String(60), nullable=False, default="excel_mapping")
     status = Column(String(50), nullable=False)
     message = Column(Text, nullable=False, default="")
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class MarketplaceCredentialModel(Base):
@@ -180,16 +199,50 @@ class MarketplaceUploadModel(Base):
     )
 
 
+class StagedImageBatchModel(Base):
+    """Persistent staging records for AI angle images awaiting user review and approval."""
+
+    __tablename__ = "staged_image_batches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_id = Column(String(64), unique=True, nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    processed_file_id = Column(
+        Integer, ForeignKey("processed_files.id"), nullable=True, index=True
+    )
+    processed_file_path = Column(String(512), nullable=False)
+    sku_id = Column(String(255), nullable=False, index=True)
+    base_image_column = Column(String(120), nullable=False)
+    base_image_url = Column(Text, nullable=False)
+    requested_angles_json = Column(JSONB, nullable=False, default=list)
+    preview_paths_json = Column(JSONB, nullable=False, default=dict)
+    approved_angles_json = Column(JSONB, nullable=False, default=list)
+    status = Column(String(50), nullable=False, default="pending_approval")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class GeneratedSKUImageModel(Base):
-    """Persisted AI angle image generation results linked to a SKU and base image URL."""
+    """Persisted AI angle image generation results linked to a SKU and processed file."""
 
     __tablename__ = "generated_sku_images"
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     raw_file_id = Column(Integer, ForeignKey("raw_files.id"), nullable=True, index=True)
+    processed_file_id = Column(
+        Integer, ForeignKey("processed_files.id"), nullable=True, index=True
+    )
+    staged_batch_id = Column(
+        String(64),
+        ForeignKey("staged_image_batches.batch_id"),
+        nullable=True,
+        index=True,
+    )
     sku_id = Column(String(255), nullable=False, index=True)
     base_image_column = Column(String(120), nullable=False)
     base_image_url = Column(Text, nullable=False)
+    approved_angles_json = Column(JSONB, nullable=False, default=list)
     hosted_urls_json = Column(JSONB, nullable=False, default=dict)
+    updated_template_path = Column(String(512), nullable=False, default="")
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)

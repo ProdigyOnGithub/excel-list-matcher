@@ -17,7 +17,12 @@ from workflow.marketplace_upload import (
     MarketplaceUploaderFactory,
     MyntraMarketplaceUploader,
 )
-from workflow.repository import MappingRepository
+from workflow.routers import (
+    auth_router,
+    image_generation_router,
+    marketplace_router,
+    matching_router,
+)
 from workflow.schemas import (
     ColumnRule,
     CredentialField,
@@ -29,10 +34,12 @@ from workflow.schemas import (
     MappingSpec,
     MarketplaceAccountRecord,
     MarketplaceUploadRecord,
+    ProcessedFileLineageRecord,
     ProcessedFileRecord,
     RawFileRecord,
     SKUImageGenerationResult,
     SKUImageOption,
+    StagedAngleImages,
     TemplateRecord,
     TemplateSchema,
     TransformType,
@@ -66,12 +73,14 @@ __all__ = [
     "ExecutionContext",
     "ImageInput",
     "SKUImageOption",
+    "StagedAngleImages",
     "SKUImageGenerationResult",
     "UserRecord",
     "TemplateRecord",
     "MappingProfileRecord",
     "RawFileRecord",
     "ProcessedFileRecord",
+    "ProcessedFileLineageRecord",
     "JobLogRecord",
     "MarketplaceAccountRecord",
     "MarketplaceUploadRecord",
@@ -94,7 +103,6 @@ __all__ = [
     "ConstantTransform",
     "TransformRegistry",
     "MappingEngine",
-    "MappingRepository",
     "ImageGenerator",
     "ImageHost",
     "ImgBBImageHost",
@@ -108,4 +116,8 @@ __all__ = [
     "AmazonMarketplaceUploader",
     "MyntraMarketplaceUploader",
     "MarketplaceUploaderFactory",
+    "auth_router",
+    "matching_router",
+    "image_generation_router",
+    "marketplace_router",
 ]

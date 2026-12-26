@@ -10,6 +10,7 @@ from workflow.database.orm_models import (
     MarketplaceUploadModel,
     ProcessedFileModel,
     RawFileModel,
+    StagedImageBatchModel,
     TemplateModel,
     UserModel,
 )
@@ -27,5 +28,6 @@ __all__ = [
     "JobLogModel",
     "MarketplaceCredentialModel",
     "MarketplaceUploadModel",
+    "StagedImageBatchModel",
     "GeneratedSKUImageModel",
 ]

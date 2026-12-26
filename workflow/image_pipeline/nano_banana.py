@@ -198,19 +198,24 @@ class NanoBananaAngleGenerator(ImageGenerator):
     def generate_multiple_angles(
         self,
         source_image: ImageInput,
-        angles: Optional[List[str]] = None,
+        angles: List[str],
         product_context: Optional[str] = None,
         aspect_ratio: Optional[str] = None,
         output_dir: Optional[Union[str, Path]] = None,
         filename_prefix: str = "product",
     ) -> Dict[str, Union["PILImage", str]]:
         """
-        Generate multiple camera angles from a single product image.
+        Generate the exact requested camera angles (up to 4) from a single product image.
 
         Returns `{angle: PILImage}` when `output_dir` is omitted, or `{angle: saved_path}`
         when `output_dir` is provided.
         """
-        target_angles = angles if angles is not None else ["side", "back", "detail", "look_shot"]
+        target_angles = [str(a).strip() for a in (angles or []) if str(a).strip()]
+        if not target_angles:
+            raise ValueError("At least one angle must be specified (maximum 4).")
+        if len(target_angles) > 4:
+            raise ValueError("Cannot generate more than 4 angles per product.")
+
         ref_image = self._load_image(source_image)
         results: Dict[str, Union["PILImage", str]] = {}
 
@@ -236,7 +241,7 @@ class NanoBananaAngleGenerator(ImageGenerator):
 
 def generate_product_angles(
     source_image: ImageInput,
-    angles: Optional[List[str]] = None,
+    angles: List[str],
     output_dir: Optional[Union[str, Path]] = "generated_angles",
     filename_prefix: str = "product",
     product_context: Optional[str] = None,

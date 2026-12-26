@@ -104,11 +104,12 @@ def test_config_masks_secrets_and_validates_required():
         incomplete.validate_required(["jwt_secret"])
 
 
-def test_database_module_imports_using_config():
+def test_database_module_imports_using_config(monkeypatch):
+    monkeypatch.setenv("CREDENTIALS_ENCRYPTION_KEY", Fernet.generate_key().decode("utf-8"))
     from config import config
-    import database
 
-    assert database.DATABASE_URL == config.resolved_database_url
+    db = PostgresDatabase(engine=object(), session_factory=lambda: None)
+    assert db._normalize_postgres_url(config.resolved_database_url).startswith("postgresql")
 
 
 def test_api_module_imports_using_config():

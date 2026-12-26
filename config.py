@@ -45,7 +45,7 @@ class Config:
 
     # --- AI Image Generation (Nano Banana / Gemini) ---
     gemini_api_key: str = ""
-    nano_banana_model: str = "gemini-3.1-flash-lite-image"
+    nano_banana_model: str = "gemini-nano-banana-2.1"
 
     # --- Free Image Hosting (ImgBB) ---
     imgbb_api_key: str = ""
