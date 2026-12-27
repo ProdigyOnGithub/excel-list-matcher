@@ -39,6 +39,7 @@ from workflow.schemas import (
     RawFileRecord,
     TemplateRecord,
     UserRecord,
+    validate_mapping_spec,
 )
 from workflow.suggester import MappingSuggester
 from workflow.templates import TemplateParser
@@ -70,6 +71,7 @@ def _to_template_response(record: TemplateRecord) -> TemplateResponse:
         header_row_index=record.schema.header_row_index,
         category_headers=list(record.schema.category_headers),
         target_columns=list(record.schema.target_columns),
+        image_columns=list(record.schema.image_columns),
         file_path=record.schema.template_file_path,
         file_hash=record.file_hash,
         file_size_bytes=record.file_size_bytes,
@@ -250,6 +252,8 @@ def suggest_mapping(
 
     try:
         spec = suggester.suggest(raw_df, tpl.schema)
+        if not spec.template_id:
+            spec.template_id = str(tpl.id)
     except NotImplementedError as exc:
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
     except ValueError as exc:
@@ -267,7 +271,7 @@ def suggest_mapping(
     "/mappings",
     response_model=MappingProfileResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Save a customized mapping profile",
+    summary="Save a customized 1-to-1 / UUID mapping profile",
 )
 def save_mapping(
     payload: MappingSaveRequest,
@@ -276,6 +280,16 @@ def save_mapping(
 ) -> MappingProfileResponse:
     try:
         spec = MappingSpec.from_json(payload.spec)
+        tpl_id = int(spec.template_id)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    tpl = db.get_template(template_id=tpl_id, user_id=user.id)
+    if tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+
+    try:
+        validate_mapping_spec(spec, tpl.schema)
         saved = db.save_mapping_profile(user_id=user.id, spec=spec)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -295,6 +309,16 @@ def update_mapping(
 ) -> MappingProfileResponse:
     try:
         spec = MappingSpec.from_json(payload.spec)
+        tpl_id = int(spec.template_id)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    tpl = db.get_template(template_id=tpl_id, user_id=user.id)
+    if tpl is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+
+    try:
+        validate_mapping_spec(spec, tpl.schema)
         updated = db.update_mapping_profile(
             profile_id=profile_id, user_id=user.id, spec=spec
         )

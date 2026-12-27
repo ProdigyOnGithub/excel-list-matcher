@@ -24,17 +24,8 @@ from workflow.suggester import (
     MyntraKnowledgePack,
 )
 from workflow.templates import ExcelWriter, TemplateParser
-from workflow.transforms import (
-    CoalesceTransform,
-    ConcatTransform,
-    ConstantTransform,
-    DirectTransform,
-    FormulaTransform,
-    GroupSequenceTransform,
-    LookupTransform,
-    TransformRegistry,
-)
-from workflow.schemas import TransformType, UserRecord
+from workflow.transforms import create_default_registry
+from workflow.schemas import UserRecord
 
 security = HTTPBearer()
 
@@ -59,16 +50,8 @@ def get_mapping_suggester() -> MappingSuggester:
 
 @lru_cache(maxsize=1)
 def get_mapping_engine() -> MappingEngine:
-    """Return the configured MappingEngine with registered transform strategies."""
-    registry = TransformRegistry()
-    registry.register(TransformType.DIRECT, DirectTransform())
-    registry.register(TransformType.COALESCE, CoalesceTransform())
-    registry.register(TransformType.CONCAT, ConcatTransform())
-    registry.register(TransformType.GROUP_SEQUENCE, GroupSequenceTransform())
-    registry.register(TransformType.FORMULA, FormulaTransform())
-    registry.register(TransformType.LOOKUP, LookupTransform())
-    registry.register(TransformType.CONSTANT, ConstantTransform())
-    return MappingEngine(registry=registry, writer=ExcelWriter())
+    """Return the configured MappingEngine with 1-to-1 Direct, UUID, and Constant strategies."""
+    return MappingEngine(registry=create_default_registry(), writer=ExcelWriter())
 
 
 @lru_cache(maxsize=1)

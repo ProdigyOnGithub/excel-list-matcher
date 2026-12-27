@@ -1,0 +1,9 @@
+[auth]
+enabled = true
+providers = ["email"]
+signup = "open"
+
+[ai]
+required = true
+pin = "google"
+description = "Google AI key used for generating draft product image views. Every generated image requires user approval before export."

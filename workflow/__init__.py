@@ -7,6 +7,7 @@ from workflow.image_pipeline import (
     ImageGenerator,
     ImageHost,
     ImgBBImageHost,
+    LocalDiskImageHost,
     NanoBananaAngleGenerator,
     SKUImageGenerationService,
     generate_product_angles,
@@ -45,6 +46,9 @@ from workflow.schemas import (
     TransformType,
     UploadResult,
     UserRecord,
+    detect_image_columns,
+    is_sku_column,
+    validate_mapping_spec,
 )
 from workflow.suggester import (
     AmazonKnowledgePack,
@@ -54,15 +58,12 @@ from workflow.suggester import (
 )
 from workflow.templates import ExcelWriter, TemplateParser
 from workflow.transforms import (
-    CoalesceTransform,
-    ConcatTransform,
     ConstantTransform,
     DirectTransform,
-    FormulaTransform,
-    GroupSequenceTransform,
-    LookupTransform,
     TransformRegistry,
     TransformStrategy,
+    UUIDTransform,
+    create_default_registry,
 )
 
 __all__ = [
@@ -85,6 +86,9 @@ __all__ = [
     "MarketplaceAccountRecord",
     "MarketplaceUploadRecord",
     "GeneratedSKUImageRecord",
+    "detect_image_columns",
+    "is_sku_column",
+    "validate_mapping_spec",
     "DatabaseInterface",
     "PostgresDatabase",
     "TemplateParser",
@@ -95,17 +99,15 @@ __all__ = [
     "MappingSuggester",
     "TransformStrategy",
     "DirectTransform",
-    "CoalesceTransform",
-    "ConcatTransform",
-    "GroupSequenceTransform",
-    "FormulaTransform",
-    "LookupTransform",
+    "UUIDTransform",
     "ConstantTransform",
     "TransformRegistry",
+    "create_default_registry",
     "MappingEngine",
     "ImageGenerator",
     "ImageHost",
     "ImgBBImageHost",
+    "LocalDiskImageHost",
     "ImageGenerationPipeline",
     "SKUImageGenerationService",
     "NanoBananaAngleGenerator",

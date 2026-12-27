@@ -96,13 +96,21 @@ def test_mapping_spec_json_roundtrip():
         rules=[
             ColumnRule(
                 target_column="vendorSkuCode",
-                transform_type=TransformType.CONCAT,
-                source_columns=["Check", "Color", "Size"],
-                params={"separator": "-"},
+                transform_type=TransformType.UUID,
+                source_columns=[],
+                params={"prefix": "SKU-"},
+                required=False,
+                confidence=1.0,
+                suggested_by="uuid_sku_generator",
+            ),
+            ColumnRule(
+                target_column="Front Image",
+                transform_type=TransformType.DIRECT,
+                source_columns=["img1"],
                 required=True,
-                confidence=0.99,
+                confidence=0.95,
                 suggested_by="myntra_pack",
-            )
+            ),
         ],
     )
 

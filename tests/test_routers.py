@@ -49,9 +49,9 @@ from workflow.schemas import (
     UploadResult,
     UserRecord,
 )
-from workflow.suggester import MappingSuggester
+from workflow.suggester import AmazonKnowledgePack, MappingSuggester, MyntraKnowledgePack
 from workflow.templates import ExcelWriter, TemplateParser
-from workflow.transforms import ConstantTransform, DirectTransform, TransformRegistry
+from workflow.transforms import create_default_registry
 
 
 class InMemoryDatabase(DatabaseInterface):
@@ -522,51 +522,6 @@ class InMemoryDatabase(DatabaseInterface):
         ]
 
 
-class _FakeDirect(DirectTransform):
-    def apply(self, df, rule, ctx):
-        col = ctx.resolved_columns.get(rule.source_columns[0])
-        return df[col] if col else pd.Series([rule.default_value] * len(df), index=df.index)
-
-
-class _FakeConstant(ConstantTransform):
-    def apply(self, df, rule, ctx):
-        return pd.Series([rule.default_value] * len(df), index=df.index)
-
-
-class _FakeWriter(ExcelWriter):
-    def write(self, df, output_path, schema):
-        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-        df.to_excel(output_path, index=False)
-
-
-class _FakeParser(TemplateParser):
-    def parse(self, file_path: str, header_row: Optional[int] = None) -> TemplateSchema:
-        df = pd.read_excel(file_path, nrows=0)
-        return TemplateSchema(
-            template_id="",
-            sheet_name="Sheet1",
-            header_row_index=header_row or 0,
-            target_columns=[str(c).strip() for c in df.columns],
-            template_file_path=file_path,
-        )
-
-
-class _FakeSuggester(MappingSuggester):
-    def suggest(self, raw_df: pd.DataFrame, schema: TemplateSchema) -> MappingSpec:
-        return MappingSpec(
-            name="Suggested",
-            template_id=schema.template_id,
-            rules=[
-                ColumnRule(
-                    target_column="vendorSkuCode",
-                    transform_type=TransformType.DIRECT,
-                    source_columns=["SKU"],
-                    required=True,
-                )
-            ],
-        )
-
-
 class _FakeGenerator(ImageGenerator):
     def generate_angle(self, source_image, angle, product_context=None, aspect_ratio=None):
         return Image.new("RGB", (12, 12), color=(0, 120, 255))
@@ -657,15 +612,14 @@ def router_client(tmp_path, monkeypatch):
     img_service = SKUImageGenerationService(
         pipeline=ImageGenerationPipeline(generator=_FakeGenerator(), host=fake_host)
     )
-    reg = TransformRegistry()
-    reg.register(TransformType.DIRECT, _FakeDirect())
-    reg.register(TransformType.CONSTANT, _FakeConstant())
-    engine = MappingEngine(registry=reg, writer=_FakeWriter())
+    engine = MappingEngine(registry=create_default_registry(), writer=ExcelWriter())
+    parser = TemplateParser()
+    suggester = MappingSuggester(packs=[MyntraKnowledgePack(), AmazonKnowledgePack()])
 
     test_app = api.create_app()
     test_app.dependency_overrides[get_db_service] = lambda: fake_db
-    test_app.dependency_overrides[get_template_parser] = lambda: _FakeParser()
-    test_app.dependency_overrides[get_mapping_suggester] = lambda: _FakeSuggester()
+    test_app.dependency_overrides[get_template_parser] = lambda: parser
+    test_app.dependency_overrides[get_mapping_suggester] = lambda: suggester
     test_app.dependency_overrides[get_mapping_engine] = lambda: engine
     test_app.dependency_overrides[get_image_service] = lambda: img_service
 
@@ -693,9 +647,18 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     token = reg_resp.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
-    # 3. Upload variable template (records SHA-256 hash & unique path)
+    # 3. Upload variable template with 4 image columns (records SHA-256 hash & image_columns)
     tpl_bytes = _excel_bytes(
-        pd.DataFrame({"vendorSkuCode": [], "Front Image": [], "Side Image": [], "Detail Angle": []})
+        pd.DataFrame(
+            {
+                "vendorSkuCode": [],
+                "vendorArticleName": [],
+                "Front Image": [],
+                "Side Image": [],
+                "Back Image": [],
+                "Detail Angle": [],
+            }
+        )
     )
     tpl_resp = client.post(
         "/templates",
@@ -706,10 +669,24 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     assert tpl_resp.status_code == 201
     tpl_id = tpl_resp.json()["id"]
     assert len(tpl_resp.json()["file_hash"]) == 64
+    assert tpl_resp.json()["image_columns"] == [
+        "Front Image",
+        "Side Image",
+        "Back Image",
+        "Detail Angle",
+    ]
 
-    # Suggest mapping persists sample raw file and returns raw_file_id
+    # Suggest mapping persists sample raw file and auto-suggests UUID SKU + 1-to-1 column + primary image
     sample_raw = _excel_bytes(
-        pd.DataFrame({"SKU": ["SKU-101"], "img1": ["https://cdn.example.com/front.jpg"]})
+        pd.DataFrame(
+            {
+                "Product Name": ["Red Knit", "Blue Knit"],
+                "img1": [
+                    "https://cdn.example.com/front.jpg",
+                    "https://cdn.example.com/blue.jpg",
+                ],
+            }
+        )
     )
     sugg_resp = client.post(
         "/mappings/suggest",
@@ -721,22 +698,51 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     assert sugg_resp.json()["raw_file_id"] > 0
     assert len(client.get("/raw-files", headers=headers).json()) == 1
 
-    # Save v1 & update v2 mapping profile
+    suggested_rules = {r["target_column"]: r for r in sugg_resp.json()["suggested_spec"]["rules"]}
+    assert suggested_rules["vendorSkuCode"]["transform_type"] == "uuid"
+    assert suggested_rules["vendorArticleName"]["transform_type"] == "direct"
+    assert suggested_rules["vendorArticleName"]["source_columns"] == ["Product Name"]
+    assert suggested_rules["Front Image"]["transform_type"] == "direct"
+    assert suggested_rules["Front Image"]["source_columns"] == ["img1"]
+
+    # Validation guard: reject saving a mapping with NO image column mapped when template needs images
+    no_img_spec = MappingSpec(
+        name="Missing Images",
+        template_id=str(tpl_id),
+        rules=[
+            ColumnRule(target_column="vendorSkuCode", transform_type=TransformType.UUID),
+            ColumnRule(
+                target_column="vendorArticleName",
+                transform_type=TransformType.DIRECT,
+                source_columns=["Product Name"],
+            ),
+        ],
+    ).to_json()
+    bad_resp = client.post("/mappings", headers=headers, json={"spec": no_img_spec})
+    assert bad_resp.status_code == 400
+    assert "at least one image column" in bad_resp.json()["detail"].lower()
+
+    # Save v1 & update v2 mapping profile (UUID SKU + 1-to-1 name + at least 1 image column mapped)
     spec_v1 = MappingSpec(
         name="Profile A",
         template_id=str(tpl_id),
         rules=[
             ColumnRule(
                 target_column="vendorSkuCode",
+                transform_type=TransformType.UUID,
+                params={"prefix": "SKU-"},
+            ),
+            ColumnRule(
+                target_column="vendorArticleName",
                 transform_type=TransformType.DIRECT,
-                source_columns=["SKU"],
+                source_columns=["Product Name"],
                 required=True,
             ),
             ColumnRule(
                 target_column="Front Image",
                 transform_type=TransformType.DIRECT,
                 source_columns=["img1"],
-                required=False,
+                required=True,
             ),
         ],
     ).to_json()
@@ -747,7 +753,7 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     v2_id = v2_resp.json()["id"]
     assert v2_resp.json()["version"] == 2
 
-    # 4. Run /process -> single updated JobLog row, hash/size stored, unique paths
+    # 4. Run /process -> unique UUID SKUs per row, single updated JobLog row, hash/size stored
     proc_resp = client.post(
         "/process",
         headers=headers,
@@ -759,9 +765,16 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     orig_proc_hash = fake_db.processed_files[processed_file_id].file_hash
     assert len(orig_proc_hash) == 64
 
-    # 5. Image inspection & generation uses PROCESSED FILE ONLY (not raw file!)
+    processed_df = pd.read_excel(fake_db.processed_files[processed_file_id].output_path)
+    sku_ids = processed_df["vendorSkuCode"].tolist()
+    assert len(sku_ids) == 2
+    assert len(set(sku_ids)) == 2
+    assert all(str(s).startswith("SKU-") for s in sku_ids)
+    first_uuid_sku = str(sku_ids[0])
+
+    # 5. Image inspection & generation uses PROCESSED FILE ONLY with generated UUID SKU ID
     sku_imgs = client.get(
-        "/images/sku/SKU-101",
+        f"/images/sku/{first_uuid_sku}",
         headers=headers,
         params={"processed_file_id": processed_file_id},
     )
@@ -777,7 +790,7 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
             "/images/generate",
             headers=headers,
             json={
-                "sku_id": "SKU-101",
+                "sku_id": first_uuid_sku,
                 "base_image": "Front Image",
                 "angles": ["side", "detail"],
                 "processed_file_id": processed_file_id,
@@ -803,13 +816,13 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     assert app_resp.status_code == 200
     assert app_resp.json()["approved_angles"] == ["side"]
     assert app_resp.json()["processed_file_id"] == processed_file_id
-    assert fake_host.uploads == ["SKU-101_side.png"]
+    assert fake_host.uploads == [f"{first_uuid_sku}_side.png"]
 
     # Processed file hash updated after AI image enrichment!
     assert fake_db.processed_files[processed_file_id].file_hash != orig_proc_hash
 
     final_df = pd.read_excel(app_resp.json()["updated_template_path"])
-    assert final_df.loc[0, "Side Image"] == "https://imgbb.example/SKU-101_side.png"
+    assert final_df.loc[0, "Side Image"] == f"https://imgbb.example/{first_uuid_sku}_side.png"
 
     # 6. Marketplace upload using bundle lookup + 7. Full end-to-end lineage check
     client.post(

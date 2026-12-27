@@ -39,6 +39,7 @@ class TemplateResponse(BaseModel):
     header_row_index: int
     category_headers: List[str] = Field(default_factory=list)
     target_columns: List[str] = Field(default_factory=list)
+    image_columns: List[str] = Field(default_factory=list)
     file_path: str = ""
     file_hash: str = ""
     file_size_bytes: int = 0

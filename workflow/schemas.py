@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 import pandas as pd
 
@@ -12,16 +13,58 @@ if TYPE_CHECKING:
 
 ImageInput = Union[str, Path, bytes, "PILImage"]
 
+_IMAGE_TOKEN_RE = re.compile(
+    r"(?:^|[_\s-])(?:images?|imgs?|img\d+|image\d+|thumbnails?|thumbs?|photos?|pictures?|pics?|detail[_\s-]*angles?|look[_\s-]*shots?)(?:$|[_\s-]|\d|urls?|links?)",
+    re.IGNORECASE,
+)
+
+_SKU_COLUMN_NAMES = {
+    "vendorsku",
+    "vendorskucode",
+    "skucode",
+    "sku",
+    "skuid",
+    "productsku",
+    "sellersku",
+    "vendor_sku_code",
+    "sku_code",
+    "sku_id",
+    "vendor_sku",
+    "seller_sku",
+    "product_sku",
+}
+
+
+def _normalize_token_text(name: str) -> str:
+    """Split camelCase/PascalCase tokens so word-boundary matching handles any casing."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or "").strip())
+    return re.sub(r"([a-zA-Z])(\d)", r"\1_\2", spaced)
+
+
+def detect_image_columns(columns: List[str]) -> List[str]:
+    """Identify target template columns intended for product images/URLs."""
+    detected: List[str] = []
+    for col in columns or []:
+        text = str(col).strip()
+        if not text:
+            continue
+        normalized = _normalize_token_text(text)
+        if _IMAGE_TOKEN_RE.search(normalized):
+            detected.append(text)
+    return detected
+
+
+def is_sku_column(column_name: str) -> bool:
+    """Return True if a template column represents a unique product/SKU identifier."""
+    cleaned = re.sub(r"[^a-z0-9]+", "", str(column_name or "").strip().lower())
+    return cleaned in _SKU_COLUMN_NAMES
+
 
 class TransformType(str, Enum):
-    """Supported column transformation strategies."""
+    """Supported column transformation strategies (1-to-1 direct copy, UUID SKU, or constant)."""
 
     DIRECT = "direct"
-    COALESCE = "coalesce"
-    CONCAT = "concat"
-    GROUP_SEQUENCE = "group_sequence"
-    FORMULA = "formula"
-    LOOKUP = "lookup"
+    UUID = "uuid"
     CONSTANT = "constant"
 
 
@@ -35,6 +78,14 @@ class TemplateSchema:
     category_headers: List[str] = field(default_factory=list)
     target_columns: List[str] = field(default_factory=list)
     template_file_path: str = ""
+    image_columns: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.target_columns = [str(c).strip() for c in self.target_columns if str(c).strip()]
+        if self.image_columns:
+            self.image_columns = [str(c).strip() for c in self.image_columns if str(c).strip()]
+        else:
+            self.image_columns = detect_image_columns(self.target_columns)
 
 
 @dataclass
@@ -115,6 +166,46 @@ class MappingSpec:
             version=int(data.get("version", 1)),
             rules=rules,
             defaults=dict(data.get("defaults", {})),
+        )
+
+
+def validate_mapping_spec(
+    spec: MappingSpec, schema: Optional[TemplateSchema] = None
+) -> None:
+    """
+    Validate 1-to-1 / UUID / Constant mapping rules and template image coverage:
+    - Each `direct` rule must map exactly 1 non-empty raw column (no column sums/concats).
+    - If the template contains image columns (e.g., 4-5 image slots), at least one
+      template image column must have a `direct` mapping to a raw column.
+    """
+    for rule in spec.rules:
+        if rule.transform_type == TransformType.DIRECT:
+            cleaned = [str(c).strip() for c in rule.source_columns if str(c).strip()]
+            if len(cleaned) != 1:
+                raise ValueError(
+                    f"Target column '{rule.target_column}' requires exactly 1 source column "
+                    "for 1-to-1 direct mapping."
+                )
+
+    if schema is None:
+        return
+
+    image_cols = schema.image_columns or detect_image_columns(schema.target_columns)
+    if not image_cols:
+        return
+
+    image_col_set = set(image_cols)
+    has_mapped_image = any(
+        rule.target_column in image_col_set
+        and rule.transform_type == TransformType.DIRECT
+        and len([c for c in rule.source_columns if str(c).strip()]) == 1
+        for rule in spec.rules
+    )
+    if not has_mapped_image:
+        preview = ", ".join(image_cols[:5])
+        raise ValueError(
+            f"Template contains image columns ({preview}); kindly map a raw column "
+            "to at least one image column to proceed further."
         )
 
 
