@@ -1,9 +1,11 @@
-"""Authentication router (register, login, current user profile)."""
+"""Authentication router (register, login, logout, current user profile)."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from config import config
 from workflow.database import DatabaseInterface
 from workflow.routers.dependencies import (
+    AUTH_COOKIE_NAME,
     create_access_token,
     get_current_user,
     get_db_service,
@@ -29,6 +31,17 @@ def _to_user_response(user: UserRecord) -> UserResponse:
     )
 
 
+def _set_auth_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=max(60, int(config.jwt_expire_minutes) * 60),
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+
+
 @router.post(
     "/register",
     response_model=TokenResponse,
@@ -37,6 +50,7 @@ def _to_user_response(user: UserRecord) -> UserResponse:
 )
 def register_user(
     payload: RegisterRequest,
+    response: Response,
     db: DatabaseInterface = Depends(get_db_service),
 ) -> TokenResponse:
     try:
@@ -49,6 +63,7 @@ def register_user(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     token = create_access_token(subject=str(user.id), extra_claims={"email": user.email})
+    _set_auth_cookie(response, token)
     return TokenResponse(access_token=token, user=_to_user_response(user))
 
 
@@ -59,6 +74,7 @@ def register_user(
 )
 def login_user(
     payload: LoginRequest,
+    response: Response,
     db: DatabaseInterface = Depends(get_db_service),
 ) -> TokenResponse:
     user = db.authenticate_user(email=payload.email, password=payload.password)
@@ -69,7 +85,14 @@ def login_user(
         )
 
     token = create_access_token(subject=str(user.id), extra_claims={"email": user.email})
+    _set_auth_cookie(response, token)
     return TokenResponse(access_token=token, user=_to_user_response(user))
+
+
+@router.post("/logout", summary="Clear browser authentication session cookie")
+def logout_user(response: Response):
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"ok": True}
 
 
 @router.get(

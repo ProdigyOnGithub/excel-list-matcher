@@ -80,13 +80,30 @@ function toast(message, isError = false) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => el.classList.remove("show"), 3400);
 }
+const TOKEN_KEY = "catazo_access_token";
+
+function getAuthHeaders(extra = {}) {
+  const token = localStorage.getItem(TOKEN_KEY);
+  return token ? { ...extra, Authorization: "Bearer " + token } : { ...extra };
+}
+
 async function api(url, options = {}) {
-  const response = await fetch(API + url, options);
+  const headers = getAuthHeaders(options.headers || {});
+  const response = await fetch(API + url, {
+    credentials: "same-origin",
+    ...options,
+    headers,
+  });
   const type = response.headers.get("content-type") || "";
   let body;
   if (type.includes("application/json")) body = await response.json();
   else body = await response.text();
-  if (!response.ok) throw new Error(body?.error || body?.message || "Request failed (" + response.status + ").");
+  if (!response.ok) {
+    if (response.status === 401) {
+      localStorage.removeItem(TOKEN_KEY);
+    }
+    throw new Error(body?.error || body?.detail || body?.message || "Request failed (" + response.status + ").");
+  }
   return body;
 }
 function isTeamAdmin() { return !!state.member && ["owner", "admin"].includes(state.member.role); }
@@ -694,10 +711,16 @@ function guessSourceIndex(target, sourceHeaders) {
 }
 async function loadTemplateForMapping(template) {
   if (state.templateCache[template.id]) return state.templateCache[template.id];
-  const response = await fetch(API + "/templates/" + template.id);
+  const response = await fetch(API + "/templates/" + template.id, {
+    credentials: "same-origin",
+    headers: getAuthHeaders(),
+  });
   if (!response.ok) {
     let msg = "Could not read template workbook.";
-    try { msg = (await response.json()).error || msg; } catch (_) {}
+    try {
+      const errBody = await response.json();
+      msg = errBody.error || errBody.detail || msg;
+    } catch (_) {}
     throw new Error(msg);
   }
   const bytes = await response.arrayBuffer();
@@ -875,10 +898,16 @@ function extFromType(type, url) {
   return ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" }[type] || "jpg");
 }
 async function fetchImage(url) {
-  const response = await fetch(API + "/image-proxy?url=" + encodeURIComponent(url));
+  const response = await fetch(API + "/image-proxy?url=" + encodeURIComponent(url), {
+    credentials: "same-origin",
+    headers: getAuthHeaders(),
+  });
   if (!response.ok) {
     let message = "Image download failed";
-    try { message = (await response.json()).error || message; } catch (_) {}
+    try {
+      const errBody = await response.json();
+      message = errBody.error || errBody.detail || message;
+    } catch (_) {}
     throw new Error(message);
   }
   return { blob: await response.blob(), type: response.headers.get("content-type") || "image/jpeg" };
@@ -1266,23 +1295,40 @@ document.addEventListener("drop", async event => {
   }
 });
 
+async function signOutWorkspace() {
+  try {
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+  } catch (_) {}
+  localStorage.removeItem(TOKEN_KEY);
+  location.replace("/login.html");
+}
+
 function renderAccessDenied(message) {
   $("#view").innerHTML = '<section class="access-denied"><div class="access-denied-mark">!</div><div class="eyebrow">WORKSPACE ACCESS</div><h1>Access not available</h1><p>' + esc(message || "This email is not part of the Email Fashion workspace.") + '</p><p>Ask the workspace Owner or Admin to invite your work email and assign your role and marketplaces.</p><button class="btn btn-secondary" id="sign-out-access">Sign out</button></section>';
-  $("#sign-out-access")?.addEventListener("click", async () => {
-    try { await window.hatchable.auth.signOut(); } finally { location.replace("/login"); }
-  });
+  $("#sign-out-access")?.addEventListener("click", signOutWorkspace);
 }
+
+$("#sign-out-btn")?.addEventListener("click", signOutWorkspace);
 
 (async function init() {
   try {
-    try { await fetch(API + "/account/bootstrap", { method:"POST", credentials:"same-origin" }); } catch (_) {}
-    const auth = window.hatchable && window.hatchable.auth;
-    const session = auth ? await auth.getSession() : null;
-    if (!session?.user) {
+    const meRes = await fetch("/auth/me", {
+      credentials: "same-origin",
+      headers: getAuthHeaders(),
+    });
+    if (!meRes.ok) {
+      localStorage.removeItem(TOKEN_KEY);
       const next = location.pathname + location.search;
-      location.replace("/login?next=" + encodeURIComponent(next || "/"));
+      location.replace("/login.html?next=" + encodeURIComponent(next || "/"));
       return;
     }
+    try {
+      await fetch(API + "/account/bootstrap", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: getAuthHeaders(),
+      });
+    } catch (_) {}
     const account = await api("/account/me");
     state.member = account.member;
     state.workspace = account.workspace;

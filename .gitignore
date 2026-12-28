@@ -4,3 +4,9 @@ __pycache__/
 .pytest_cache/
 .env
 *.db
+outputs/workspace_store/
+outputs/previews/
+outputs/generated_angles/
+outputs/processed_user_*
+uploads/templates/
+uploads/user_*

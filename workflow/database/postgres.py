@@ -347,9 +347,33 @@ class PostgresDatabase(DatabaseInterface):
         )
 
     # --- Lifecycle ---
+    def _ensure_database_exists(self) -> None:
+        """Create the target PostgreSQL database automatically if it does not exist yet."""
+        url = getattr(self.engine, "url", None)
+        if url is None or not str(getattr(url, "drivername", "")).startswith("postgresql"):
+            return
+        target_db = (url.database or "").strip()
+        if not target_db or target_db == "postgres":
+            return
+
+        admin_url = url.set(database="postgres")
+        admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT", future=True)
+        try:
+            with admin_engine.connect() as conn:
+                exists = conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :db_name"),
+                    {"db_name": target_db},
+                ).scalar()
+                if not exists:
+                    quoted = admin_engine.dialect.identifier_preparer.quote(target_db)
+                    conn.execute(text(f"CREATE DATABASE {quoted}"))
+        finally:
+            admin_engine.dispose()
+
     def init_schema(self) -> None:
         if self.engine is None:
             raise RuntimeError("Cannot create schema without an engine.")
+        self._ensure_database_exists()
         Base.metadata.create_all(bind=self.engine)
         additive_columns = (
             "ALTER TABLE templates ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64) NOT NULL DEFAULT ''",

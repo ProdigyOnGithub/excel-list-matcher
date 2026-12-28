@@ -1,10 +1,10 @@
-"""Shared FastAPI dependencies, JWT helpers, and lazy runtime service wiring."""
+"""Shared FastAPI dependencies, JWT + cookie auth helpers, and lazy runtime service wiring."""
 
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Cookie, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -27,13 +27,25 @@ from workflow.templates import ExcelWriter, TemplateParser
 from workflow.transforms import create_default_registry
 from workflow.schemas import UserRecord
 
-security = HTTPBearer()
+AUTH_COOKIE_NAME = "catazo_token"
+security = HTTPBearer(auto_error=False)
 
 
 @lru_cache(maxsize=1)
 def get_db_service() -> DatabaseInterface:
     """Return the configured PostgresDatabase singleton (overrideable in tests)."""
     return PostgresDatabase()
+
+
+@lru_cache(maxsize=1)
+def get_workspace_service():
+    """Return the Catazo WorkspaceService backed by PostgresDatabase's engine."""
+    from workflow.workspace_service import WorkspaceService
+
+    db = get_db_service()
+    if not isinstance(db, PostgresDatabase):
+        raise RuntimeError("WorkspaceService requires a PostgresDatabase backend.")
+    return WorkspaceService(engine=db.engine, session_factory=db.SessionLocal)
 
 
 @lru_cache(maxsize=1)
@@ -105,17 +117,24 @@ def create_access_token(
 
 
 def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    cookie_token: Optional[str] = Cookie(default=None, alias=AUTH_COOKIE_NAME),
     db: DatabaseInterface = Depends(get_db_service),
 ) -> UserRecord:
-    """Decode Bearer JWT and return the active UserRecord from the database."""
+    """Decode Bearer JWT or HttpOnly session cookie and return the active UserRecord."""
     if not config.jwt_secret:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="JWT_SECRET is not configured",
         )
 
-    token = credentials.credentials
+    token = credentials.credentials if credentials and credentials.credentials else cookie_token
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+        )
+
     try:
         payload = jwt.decode(
             token,
