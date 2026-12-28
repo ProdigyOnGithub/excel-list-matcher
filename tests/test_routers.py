@@ -855,3 +855,29 @@ def test_full_router_flow_auth_matching_images_lineage_and_marketplace(router_cl
     # Soft delete template succeeds cleanly without FK conflict
     assert client.delete(f"/templates/{tpl_id}", headers=headers).status_code == 204
     assert client.get("/templates", headers=headers).json() == []
+
+
+def test_router_error_handling_for_invalid_files_and_missing_mapping_profile(router_client):
+    client, _, _, _ = router_client
+
+    reg = client.post(
+        "/auth/register",
+        json={"email": "errtest@example.com", "password": "pw123456"},
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    # Invalid / non-Excel upload returns 400 (never 500)
+    bad_tpl = client.post(
+        "/templates",
+        headers=headers,
+        files={"template_file": ("not_excel.xlsx", b"plain text bytes", "application/octet-stream")},
+    )
+    assert bad_tpl.status_code == 400
+
+    # Updating nonexistent mapping profile returns 404
+    missing_put = client.put(
+        "/mappings/99999",
+        headers=headers,
+        json={"spec": {"name": "X", "template_id": "1", "rules": []}},
+    )
+    assert missing_put.status_code == 404

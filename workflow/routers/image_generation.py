@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
@@ -147,7 +148,7 @@ def generate_sku_angles(
     persisted_batch = db.create_staged_image_batch(user_id=user.id, staged=staged)
 
     preview_urls = {
-        angle: f"/images/batches/{persisted_batch.batch_id}/previews/{angle}"
+        angle: f"/images/batches/{persisted_batch.batch_id}/previews/{quote(angle, safe='')}"
         for angle in persisted_batch.requested_angles
     }
     return StagedSKUImagesResponse(

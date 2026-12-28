@@ -351,6 +351,31 @@ class PostgresDatabase(DatabaseInterface):
         if self.engine is None:
             raise RuntimeError("Cannot create schema without an engine.")
         Base.metadata.create_all(bind=self.engine)
+        additive_columns = (
+            "ALTER TABLE templates ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE templates ADD COLUMN IF NOT EXISTS file_size_bytes BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE templates ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE templates ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE raw_files ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE raw_files ADD COLUMN IF NOT EXISTS file_size_bytes BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE raw_files ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE raw_files ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS template_id INTEGER REFERENCES templates(id)",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64) NOT NULL DEFAULT ''",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS file_size_bytes BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
+            "ALTER TABLE processed_files ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            "ALTER TABLE job_logs ADD COLUMN IF NOT EXISTS job_type VARCHAR(60) NOT NULL DEFAULT 'excel_mapping'",
+            "ALTER TABLE job_logs ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ",
+            "ALTER TABLE generated_sku_images ADD COLUMN IF NOT EXISTS processed_file_id INTEGER REFERENCES processed_files(id)",
+            "ALTER TABLE generated_sku_images ADD COLUMN IF NOT EXISTS staged_batch_id VARCHAR(64)",
+            "ALTER TABLE generated_sku_images ADD COLUMN IF NOT EXISTS approved_angles_json JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE generated_sku_images ADD COLUMN IF NOT EXISTS updated_template_path VARCHAR(512) NOT NULL DEFAULT ''",
+        )
+        with self._session_scope() as db:
+            for stmt in additive_columns:
+                db.execute(text(stmt))
 
     def health_check(self) -> bool:
         with self._session_scope() as db:
@@ -551,6 +576,9 @@ class PostgresDatabase(DatabaseInterface):
                 MappingProfileModel.name == target_name,
                 MappingProfileModel.is_active.is_(True),
             ).update({"is_active": False}, synchronize_session=False)
+
+            if target_name != existing.name:
+                existing.is_active = False
 
             new_row = MappingProfileModel(
                 user_id=user_id,

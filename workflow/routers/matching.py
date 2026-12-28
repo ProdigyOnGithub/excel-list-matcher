@@ -147,9 +147,11 @@ def upload_template(
     try:
         schema = parser.parse(str(dest_path), header_row=header_row)
     except NotImplementedError as exc:
+        dest_path.unlink(missing_ok=True)
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid template file: {exc}") from exc
 
     tpl_name = (name or Path(safe_name).stem).strip()
     saved = db.save_template(
@@ -235,6 +237,7 @@ def suggest_mapping(
     try:
         raw_df = pd.read_excel(upload_path)
     except Exception as exc:
+        upload_path.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid raw Excel file: {exc}",
@@ -307,13 +310,25 @@ def update_mapping(
     user: UserRecord = Depends(get_current_user),
     db: DatabaseInterface = Depends(get_db_service),
 ) -> MappingProfileResponse:
+    existing = db.get_mapping_profile(profile_id=profile_id, user_id=user.id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Mapping profile not found",
+        )
+
     try:
         spec = MappingSpec.from_json(payload.spec)
-        tpl_id = int(spec.template_id)
+        if spec.template_id and str(spec.template_id) != str(existing.template_id):
+            raise ValueError(
+                f"Mapping profile {profile_id} belongs to template {existing.template_id}, "
+                f"not template {spec.template_id}."
+            )
+        spec.template_id = str(existing.template_id)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    tpl = db.get_template(template_id=tpl_id, user_id=user.id)
+    tpl = db.get_template(template_id=existing.template_id, user_id=user.id)
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
 
@@ -386,6 +401,7 @@ def process_excel(
     try:
         raw_df = pd.read_excel(upload_path)
     except Exception as exc:
+        upload_path.unlink(missing_ok=True)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid raw Excel file: {exc}",

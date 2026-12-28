@@ -47,7 +47,7 @@ class DirectTransform(TransformStrategy):
             return pd.Series([rule.default_value] * len(df), index=df.index)
 
         series = df[resolved_col]
-        return series.where(series.notna(), rule.default_value)
+        return series.astype(object).where(series.notna(), rule.default_value)
 
 
 class UUIDTransform(TransformStrategy):

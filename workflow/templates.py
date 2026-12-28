@@ -170,7 +170,7 @@ class ExcelWriter:
             if ws.max_row > header_row_1idx:
                 ws.delete_rows(header_row_1idx + 1, ws.max_row - header_row_1idx)
 
-            clean_df = df.where(df.notna(), "")
+            clean_df = df.astype(object).where(df.notna(), "")
             for row_offset, (_, series_row) in enumerate(clean_df.iterrows(), start=1):
                 excel_row = header_row_1idx + row_offset
                 for col_name in schema.target_columns:
@@ -186,5 +186,5 @@ class ExcelWriter:
 
     def _write_flat_excel(self, df: pd.DataFrame, output_path: str) -> None:
         """Write a flat single-header Excel workbook."""
-        clean_df = df.where(df.notna(), "")
+        clean_df = df.astype(object).where(df.notna(), "")
         clean_df.to_excel(output_path, index=False)

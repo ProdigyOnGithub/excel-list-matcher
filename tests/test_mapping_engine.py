@@ -202,3 +202,58 @@ def test_engine_generates_unique_uuid_skus_clones_multi_row_template_and_maps_on
     assert out_ws.cell(row=3, column=4).value == "https://cdn.example.com/top.jpg"
     assert out_ws.cell(row=3, column=5).value in ("", None)
     out_wb.close()
+
+
+def test_engine_handles_nullable_int64_and_nat_dates_cleanly(tmp_path):
+    schema = TemplateSchema(
+        template_id="9",
+        sheet_name="Sheet1",
+        header_row_index=0,
+        target_columns=["vendorSkuCode", "Quantity", "LaunchDate", "Front Image"],
+    )
+    raw_df = pd.DataFrame(
+        {
+            "qty": pd.Series([5, pd.NA], dtype="Int64"),
+            "launch": pd.Series([pd.Timestamp("2026-01-15"), pd.NaT]),
+            "img": ["https://cdn.example.com/a.jpg", "https://cdn.example.com/b.jpg"],
+        }
+    )
+    spec = MappingSpec(
+        name="Nullable Test",
+        template_id="9",
+        rules=[
+            ColumnRule(target_column="vendorSkuCode", transform_type=TransformType.UUID),
+            ColumnRule(target_column="Quantity", transform_type=TransformType.DIRECT, source_columns=["qty"]),
+            ColumnRule(target_column="LaunchDate", transform_type=TransformType.DIRECT, source_columns=["launch"]),
+            ColumnRule(target_column="Front Image", transform_type=TransformType.DIRECT, source_columns=["img"], required=True),
+        ],
+    )
+    engine = MappingEngine(registry=create_default_registry(), writer=ExcelWriter())
+    preview_df = engine.preview(raw_df, schema=schema, spec=spec)
+    assert preview_df.loc[0, "Quantity"] == 5
+    assert preview_df.loc[1, "Quantity"] == ""
+    assert preview_df.loc[1, "LaunchDate"] == ""
+
+    out_path = tmp_path / "nullable_out.xlsx"
+    engine.writer.write(preview_df, str(out_path), schema)
+    assert out_path.is_file()
+
+
+def test_suggester_prefers_image_column_containing_real_urls():
+    schema = TemplateSchema(
+        template_id="10",
+        sheet_name="Sheet1",
+        header_row_index=0,
+        target_columns=["vendorSkuCode", "CustomPhotoSlot", "Side Image"],
+    )
+    raw_df = pd.DataFrame(
+        {
+            "Size image": ["0.3", "0.4"],
+            "Thumb": ["https://cdn.example.com/real1.jpg", "https://cdn.example.com/real2.jpg"],
+        }
+    )
+    suggester = MappingSuggester()
+    spec = suggester.suggest(raw_df, schema)
+    rules = {r.target_column: r for r in spec.rules}
+    assert rules["CustomPhotoSlot"].transform_type == TransformType.DIRECT
+    assert rules["CustomPhotoSlot"].source_columns == ["Thumb"]

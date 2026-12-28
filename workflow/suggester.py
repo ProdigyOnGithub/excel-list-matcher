@@ -301,8 +301,27 @@ class MappingSuggester:
     def _find_any_raw_image_column(
         self, raw_df: pd.DataFrame, raw_cols: List[str]
     ) -> Optional[str]:
-        """Locate any image/URL column in raw_df to satisfy at-least-one image requirement."""
+        """Locate the best image/URL column in raw_df to satisfy at-least-one image requirement."""
+        def _has_urls(col_name: str) -> bool:
+            series = raw_df[col_name].dropna().astype(str).str.strip()
+            return bool(series.str.startswith(("http://", "https://")).any())
+
         norm_to_raw = {_norm_col(c): c for c in raw_cols}
+        # First pass: prefer columns that match image aliases AND actually contain URLs
+        for alias in self.GENERIC_IMAGE_RAW_ALIASES:
+            hit = norm_to_raw.get(_norm_col(alias))
+            if hit is not None and _has_urls(hit):
+                return hit
+
+        for col in detect_image_columns(raw_cols):
+            if col in raw_cols and _has_urls(col):
+                return col
+
+        for col in raw_cols:
+            if _has_urls(col):
+                return col
+
+        # Fallback: column-name match even if sample preview has empty values
         for alias in self.GENERIC_IMAGE_RAW_ALIASES:
             hit = norm_to_raw.get(_norm_col(alias))
             if hit is not None:
@@ -310,11 +329,6 @@ class MappingSuggester:
 
         for col in detect_image_columns(raw_cols):
             if col in raw_cols:
-                return col
-
-        for col in raw_cols:
-            series = raw_df[col].dropna().astype(str).str.strip()
-            if series.str.startswith(("http://", "https://")).any():
                 return col
 
         return None

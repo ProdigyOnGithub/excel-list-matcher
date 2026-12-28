@@ -15,6 +15,7 @@ from workflow.schemas import (
     SKUImageGenerationResult,
     SKUImageOption,
     StagedAngleImages,
+    detect_image_columns,
 )
 
 
@@ -128,12 +129,13 @@ class SKUImageGenerationService:
                 start=header_row + 1,
             ):
                 _ = row_idx
-                rows.append(
-                    [
-                        row_vals[idx - 1] if idx - 1 < len(row_vals) else None
-                        for idx in col_indices
-                    ]
-                )
+                extracted = [
+                    row_vals[idx - 1] if idx - 1 < len(row_vals) else None
+                    for idx in col_indices
+                ]
+                if not any(v is not None and str(v).strip() != "" for v in extracted):
+                    continue
+                rows.append(extracted)
         finally:
             wb.close()
 
@@ -176,8 +178,9 @@ class SKUImageGenerationService:
             ]
 
         detected: List[str] = []
+        image_named_cols = set(detect_image_columns(list(df.columns)))
         for col in df.columns:
-            if cls.IMAGE_COLUMN_PATTERN.match(col):
+            if col in image_named_cols or cls.IMAGE_COLUMN_PATTERN.match(col):
                 detected.append(col)
                 continue
 
