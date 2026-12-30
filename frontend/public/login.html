@@ -6,7 +6,7 @@
   <meta name="robots" content="noindex,nofollow">
   <meta name="theme-color" content="#F3F0E8">
   <title>Sign in · Catazo</title>
-  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/theme.css?v=19">
   <style>
     *{box-sizing:border-box}
     body{min-height:100vh;margin:0;display:grid;place-items:center;padding:24px;background:#F3F0E8;color:#171815;font-family:Inter,"DM Sans",system-ui,sans-serif}
@@ -16,16 +16,13 @@
     .card{background:#FBFAF7;border:1px solid #E4DFD4;border-radius:16px;padding:30px;box-shadow:0 12px 36px rgba(38,35,26,.06)}
     .eyebrow{font-size:10px;font-weight:800;letter-spacing:1.4px;color:#68725D;text-transform:uppercase;margin-bottom:10px}
     h1{font-size:25px;letter-spacing:-.8px;margin:0 0 9px}
-    .sub{margin:0 0 20px;font-size:13px;line-height:1.6;color:#6f7068}
-    .mode-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:18px;background:#ECEAE2;padding:4px;border-radius:10px}
-    .mode-tab{margin:0;height:36px;border:0;border-radius:7px;background:transparent;color:#4a4b44;font-size:12px;font-weight:700;cursor:pointer}
-    .mode-tab.active{background:#fff;color:#171815;box-shadow:0 1px 4px rgba(0,0,0,.08)}
-    .field{margin-bottom:14px}
-    label{display:block;font-size:11px;font-weight:700;color:#34362f;margin:0 0 6px}
-    input{width:100%;height:44px;border:1px solid #D8D2C6;border-radius:8px;background:#fff;padding:0 13px;color:#171815;font:14px inherit;outline:none}
+    .sub{margin:0 0 24px;font-size:13px;line-height:1.6;color:#6f7068}
+    label{display:block;font-size:11px;font-weight:700;color:#34362f;margin:0 0 7px}
+    input{width:100%;height:46px;border:1px solid #D8D2C6;border-radius:8px;background:#fff;padding:0 13px;color:#171815;font:14px inherit;outline:none}
     input:focus{border-color:#68765f;box-shadow:0 0 0 3px #68765f1c}
-    button.submit-btn{width:100%;height:46px;border:0;border-radius:8px;background:#29362D;color:#fff;font-size:13px;font-weight:700;margin-top:6px;cursor:pointer}
-    button.submit-btn:disabled{opacity:.55;cursor:wait}
+    button{width:100%;height:46px;border:0;border-radius:8px;background:#29362D;color:#fff;font-size:13px;font-weight:700;margin-top:12px;cursor:pointer}
+    button:disabled{opacity:.55;cursor:wait}
+    button.secondary{background:#ECEAE2;color:#34362f}
     .status{min-height:20px;margin-top:13px;font-size:12px;line-height:1.5;color:#77786f}
     .status.error{color:#A64F49}
     .foot{margin-top:18px;text-align:center;font-size:11px;color:#85847a}
@@ -39,33 +36,24 @@
       <span>Catazo</span>
     </div>
     <section class="card">
-      <div class="eyebrow">EMAIL FASHION WORKSPACE</div>
-      <h1 id="heading">Sign in to your workspace</h1>
-      <p class="sub" id="description">Sign in with your workspace email and password, or create a new account.</p>
-
-      <div class="mode-tabs" role="tablist">
-        <button type="button" class="mode-tab active" id="tab-login">Sign in</button>
-        <button type="button" class="mode-tab" id="tab-register">Create account</button>
-      </div>
-
+      <div class="eyebrow">MARKETPLACE OPERATIONS</div>
+      <h1 id="heading">Sign in to Catazo</h1>
+      <p class="sub" id="description">Enter your work email and password to open your catalog workspace.</p>
       <form id="auth-form">
-        <div class="field" id="name-wrap" hidden>
+        <div id="name-field" hidden>
           <label for="full-name">Full name</label>
-          <input id="full-name" type="text" autocomplete="name" placeholder="Arihant Jain">
+          <input id="full-name" type="text" autocomplete="name" placeholder="Aria Sharma" style="margin-bottom:14px">
         </div>
-        <div class="field">
-          <label for="email">Work email</label>
-          <input id="email" type="email" autocomplete="email" placeholder="name@company.com" required>
-        </div>
-        <div class="field">
-          <label for="password">Password</label>
-          <input id="password" type="password" autocomplete="current-password" minlength="6" placeholder="••••••••" required>
-        </div>
-        <button class="submit-btn" id="submit-btn" type="submit">Sign in →</button>
+        <label for="email">Work email</label>
+        <input id="email" type="email" autocomplete="username" placeholder="name@company.com" required style="margin-bottom:14px">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" minlength="6" placeholder="••••••••" required>
+        <button id="submit-btn" type="submit">Sign in →</button>
+        <button class="secondary" id="toggle-mode" type="button">Create a new account</button>
       </form>
       <div class="status" id="status" role="status" aria-live="polite"></div>
     </section>
-    <div class="foot">Powered by your local Excel-Matcher FastAPI &amp; PostgreSQL backend.</div>
+    <div class="foot">Secure access to your product and marketplace workspace.</div>
   </main>
   <script>
     (async function () {
@@ -73,66 +61,68 @@
       const params = new URLSearchParams(location.search);
       let next = params.get("next") || "/";
       if (!next.startsWith("/") || next.startsWith("//")) next = "/";
-
       let mode = "login";
-      const status = (msg, error=false) => {
-        $("status").textContent = msg;
-        $("status").classList.toggle("error", error);
+      const status = (message, error=false) => { $("status").textContent = message; $("status").classList.toggle("error", error); };
+      const go = path => location.replace(path);
+      const routeAfterSignIn = async (token) => {
+        status("Preparing your Catazo workspace…");
+        const headers = { "Accept": "application/json" };
+        if (token) headers["Authorization"] = "Bearer " + token;
+        try {
+          const response = await fetch("/api/account/workspaces", { credentials:"same-origin", headers });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data?.detail || data?.error || "We couldn't load your workspace memberships. Please try again.");
+          if (!Array.isArray(data.workspaces) || !data.workspaces.length) {
+            go("/onboarding.html?next=" + encodeURIComponent(next));
+            return;
+          }
+          go(next);
+        } catch (error) {
+          status(error.message || "We couldn't prepare your workspace. Please try again.", true);
+        }
       };
-      const redirect = () => location.replace(next);
 
+      const existingToken = (() => { try { return localStorage.getItem("catazo_token") || ""; } catch (_) { return ""; } })();
       try {
-        const res = await fetch("/auth/me", { credentials: "same-origin" });
-        if (res.ok) { redirect(); return; }
+        const meHeaders = existingToken ? { "Authorization": "Bearer " + existingToken } : {};
+        const meRes = await fetch("/auth/me", { credentials:"same-origin", headers: meHeaders });
+        if (meRes.ok) { await routeAfterSignIn(existingToken); return; }
       } catch (_) {}
 
-      const setMode = (nextMode) => {
-        mode = nextMode;
-        const isRegister = mode === "register";
-        $("tab-login").classList.toggle("active", !isRegister);
-        $("tab-register").classList.toggle("active", isRegister);
-        $("name-wrap").hidden = !isRegister;
-        $("heading").textContent = isRegister ? "Create your account" : "Sign in to your workspace";
-        $("submit-btn").textContent = isRegister ? "Create account →" : "Sign in →";
-        $("password").autocomplete = isRegister ? "new-password" : "current-password";
+      $("toggle-mode").addEventListener("click", () => {
+        mode = mode === "login" ? "register" : "login";
+        const isReg = mode === "register";
+        $("name-field").hidden = !isReg;
+        $("heading").textContent = isReg ? "Create your Catazo account" : "Sign in to Catazo";
+        $("description").textContent = isReg ? "Set up your account to launch or join a marketplace catalog workspace." : "Enter your work email and password to open your catalog workspace.";
+        $("submit-btn").textContent = isReg ? "Create account →" : "Sign in →";
+        $("toggle-mode").textContent = isReg ? "Already have an account? Sign in" : "Create a new account";
+        $("password").setAttribute("autocomplete", isReg ? "new-password" : "current-password");
         status("");
-      };
-
-      $("tab-login").addEventListener("click", () => setMode("login"));
-      $("tab-register").addEventListener("click", () => setMode("register"));
+      });
 
       $("auth-form").addEventListener("submit", async event => {
         event.preventDefault();
         const email = $("email").value.trim().toLowerCase();
         const password = $("password").value;
-        const full_name = $("full-name").value.trim() || null;
-
+        const full_name = $("full-name").value.trim();
         $("submit-btn").disabled = true;
         status(mode === "register" ? "Creating account…" : "Signing in…");
         try {
           const endpoint = mode === "register" ? "/auth/register" : "/auth/login";
-          const payload = mode === "register" ? { email, password, full_name } : { email, password };
-          const res = await fetch(endpoint, {
+          const payload = mode === "register" ? { email, password, full_name: full_name || null } : { email, password };
+          const response = await fetch(endpoint, {
             method: "POST",
             credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
             body: JSON.stringify(payload)
           });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            throw new Error(data.detail || data.error || data.message || "Authentication failed.");
-          }
-          if (data.access_token) {
-            localStorage.setItem("catazo_access_token", data.access_token);
-          }
-          await fetch("/api/account/bootstrap", {
-            method: "POST",
-            credentials: "same-origin",
-            headers: data.access_token ? { "Authorization": "Bearer " + data.access_token } : {}
-          }).catch(() => {});
-          redirect();
+          const data = await response.json();
+          if (!response.ok) throw new Error(data?.detail || data?.error || "Authentication failed.");
+          if (data.access_token) localStorage.setItem("catazo_token", data.access_token);
+          await routeAfterSignIn(data.access_token || "");
         } catch (error) {
-          status(error.message || "Unable to sign in.", true);
+          status(error.message || "Authentication failed. Check your credentials.", true);
         } finally {
           $("submit-btn").disabled = false;
         }

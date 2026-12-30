@@ -1,6 +1,9 @@
-"""Authentication router (register, login, logout, current user profile)."""
+"""Authentication, multi-workspace membership, team access, activity, and billing overview routes."""
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 
 from config import config
 from workflow.database import DatabaseInterface
@@ -9,6 +12,8 @@ from workflow.routers.dependencies import (
     create_access_token,
     get_current_user,
     get_db_service,
+    get_optional_workspace_id,
+    raise_workspace_http_error,
 )
 from workflow.routers.schemas import (
     LoginRequest,
@@ -16,9 +21,10 @@ from workflow.routers.schemas import (
     TokenResponse,
     UserResponse,
 )
-from workflow.schemas import UserRecord
+from workflow.schemas import UserRecord, WorkspaceError
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+auth_routes = APIRouter(prefix="/auth", tags=["Authentication"])
+account_routes = APIRouter(prefix="/api", tags=["Workspace & Account"])
 
 
 def _to_user_response(user: UserRecord) -> UserResponse:
@@ -42,7 +48,7 @@ def _set_auth_cookie(response: Response, token: str) -> None:
     )
 
 
-@router.post(
+@auth_routes.post(
     "/register",
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
@@ -67,7 +73,7 @@ def register_user(
     return TokenResponse(access_token=token, user=_to_user_response(user))
 
 
-@router.post(
+@auth_routes.post(
     "/login",
     response_model=TokenResponse,
     summary="Authenticate with email & password to obtain a JWT",
@@ -89,16 +95,298 @@ def login_user(
     return TokenResponse(access_token=token, user=_to_user_response(user))
 
 
-@router.post("/logout", summary="Clear browser authentication session cookie")
+@auth_routes.post("/logout", summary="Clear browser authentication session cookie")
 def logout_user(response: Response):
     response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
     return {"ok": True}
 
 
-@router.get(
+@auth_routes.get(
     "/me",
     response_model=UserResponse,
     summary="Return the currently authenticated user",
 )
 def get_me(user: UserRecord = Depends(get_current_user)) -> UserResponse:
     return _to_user_response(user)
+
+
+# --- Workspace & Account Management (/api/account/*, /api/team, /api/activity) ---
+
+
+@account_routes.get("/account/workspaces", summary="List workspaces accessible to the signed-in user")
+def list_account_workspaces(
+    user: UserRecord = Depends(get_current_user),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {"workspaces": db.list_user_workspaces(user)}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.post(
+    "/account/workspaces/create",
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new workspace and assign current user as owner",
+)
+def create_account_workspace(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        ws = db.create_workspace(
+            user=user,
+            full_name=str(payload.get("full_name") or user.full_name or ""),
+            workspace_name=str(payload.get("workspace_name") or payload.get("name") or ""),
+        )
+        return {"workspace": ws}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.get("/account/me", summary="Return active workspace and member profile")
+def get_account_me(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        ctx = db.get_workspace_context(user, workspace_id=workspace_id)
+        return {
+            "user": _to_user_response(user).model_dump(),
+            "workspace": ctx["workspace"],
+            "member": ctx["member"],
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.post("/account/bootstrap", summary="Return initial workspace payload for UI hydration")
+def bootstrap_account(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        target_ws = workspace_id or (payload.get("workspace_id") if payload else None)
+        ctx = db.get_workspace_context(user, workspace_id=target_ws)
+        return {
+            "user": _to_user_response(user).model_dump(),
+            "workspace": ctx["workspace"],
+            "member": ctx["member"],
+            "templates": db.list_workspace_templates(user, workspace_id=ctx["workspace"]["id"]),
+            "runs": db.list_catalog_runs(user, workspace_id=ctx["workspace"]["id"])["runs"],
+            "accounts": db.list_workspace_marketplace_accounts(user, workspace_id=ctx["workspace"]["id"]),
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.get("/team", summary="List team members in the active workspace")
+def list_team(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return db.list_workspace_team(user, workspace_id=workspace_id)
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.post("/team", status_code=status.HTTP_201_CREATED, summary="Invite or add a teammate")
+def invite_team_member(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        member = db.invite_workspace_member(
+            user=user,
+            email=str(payload.get("email") or ""),
+            full_name=str(payload.get("full_name") or ""),
+            role=str(payload.get("role") or "editor"),
+            marketplace_keys=list(payload.get("marketplace_keys") or []),
+            workspace_id=workspace_id,
+        )
+        return {"member": member}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.patch("/team", summary="Update teammate role, status, or marketplace permissions")
+def update_team_member(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        member = db.update_workspace_member(
+            user=user,
+            member_id=str(payload.get("id") or ""),
+            role=payload.get("role"),
+            marketplace_keys=payload.get("marketplace_keys"),
+            status=payload.get("status"),
+            full_name=payload.get("full_name"),
+            workspace_id=workspace_id,
+        )
+        return {"member": member}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.delete("/team", summary="Remove a teammate from the workspace")
+def remove_team_member(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    member_id: Optional[str] = Query(default=None, alias="id"),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    target_id = str(member_id or (payload.get("id") if payload else "") or "").strip()
+    try:
+        return db.remove_workspace_member(user, member_id=target_id, workspace_id=workspace_id)
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.get("/activity", summary="List workspace audit activity log")
+def get_workspace_activity(
+    limit: int = Query(80, ge=1, le=300),
+    action: Optional[str] = Query(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        events = db.list_workspace_activity(
+            user, limit=limit, action_filter=action, workspace_id=workspace_id
+        )
+        return {"activity": events, "events": events}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.post("/activity", status_code=status.HTTP_201_CREATED, summary="Record workspace activity")
+def post_workspace_activity(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        ev = db.record_workspace_activity(
+            user=user,
+            action=str(payload.get("action") or "activity"),
+            target_type=payload.get("target_type"),
+            target_id=payload.get("target_id"),
+            details=payload.get("details"),
+            workspace_id=workspace_id,
+        )
+        return {"event": ev}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+# --- Deferred Commercial / Platform Endpoints (Safe Workspace Overview) ---
+
+
+@account_routes.get("/platform/admin/me", summary="Check whether user holds platform admin role")
+def get_platform_admin_me(user: UserRecord = Depends(get_current_user)):
+    return {"is_platform_admin": False, "email": user.email}
+
+
+@account_routes.get("/billing", summary="Return current workspace usage & Freemium overview")
+def get_workspace_billing(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        ctx = db.get_workspace_context(user, workspace_id=workspace_id)
+        ws_id = ctx["workspace"]["id"]
+        reports = db.list_report_exports(user, limit=200, workspace_id=ws_id)
+        runs_summary = db.list_catalog_runs(user, summary_only=True, workspace_id=ws_id)
+        media_summary = db.get_media_summary(user, workspace_id=ws_id)
+        stored_bytes = sum(int(r.get("file_size") or 0) for r in reports)
+        now = datetime.now(timezone.utc)
+        next_month = (now.replace(day=28) + timedelta(days=4)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        ) - timedelta(seconds=1)
+        entitlements = {
+            "report_retention_months": 1,
+            "activity_history_days": 30,
+            "conversion_credits": None,
+            "ai_image_credits": None,
+            "marketplaces": None,
+            "team_seats": None,
+            "storage_gb": None,
+        }
+        return {
+            "is_owner": ctx["member"]["role"] == "owner",
+            "plan": {"code": "free", "name": "Freemium", "price_paise": 0},
+            "subscription": {
+                "subscription_status": "active",
+                "current_period_end": next_month.isoformat(),
+            },
+            "entitlements": entitlements,
+            "report_archive_extension_months": 0,
+            "report_storage": {
+                "report_count": len(reports),
+                "stored_bytes": stored_bytes,
+            },
+            "usage": [
+                {
+                    "meter_code": "conversion_credit",
+                    "quantity": int(runs_summary["summary"].get("total_products") or 0),
+                },
+                {
+                    "meter_code": "ai_image_generation",
+                    "quantity": int(media_summary["stats"].get("generated") or 0),
+                },
+            ],
+            "plans": [
+                {
+                    "plan_code": "free",
+                    "name": "Freemium",
+                    "price_paise": 0,
+                    "is_public": True,
+                    "is_active": True,
+                    "entitlements": entitlements,
+                }
+            ],
+            "addons": [
+                {
+                    "addon_code": "extended_report_archive",
+                    "extension_months": 6,
+                    "price_paise": None,
+                    "enabled": False,
+                }
+            ],
+            "pending_requests": [],
+            "billing_profile": {},
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@account_routes.get("/invoices", summary="List workspace invoices")
+def list_workspace_invoices(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        db.get_workspace_context(user, workspace_id=workspace_id)
+        return {"invoices": []}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+router = APIRouter()
+router.include_router(auth_routes)
+router.include_router(account_routes)

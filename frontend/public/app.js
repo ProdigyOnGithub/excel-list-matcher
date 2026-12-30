@@ -12,6 +12,9 @@ const state = {
   view: "overview",
   member: null,
   workspace: null,
+  workspaces: [],
+  platformAdmin: false,
+  platformAdminData: null,
   team: [],
   activities: [],
   templates: [],
@@ -80,31 +83,122 @@ function toast(message, isError = false) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => el.classList.remove("show"), 3400);
 }
-const TOKEN_KEY = "catazo_access_token";
-
-function getAuthHeaders(extra = {}) {
-  const token = localStorage.getItem(TOKEN_KEY);
-  return token ? { ...extra, Authorization: "Bearer " + token } : { ...extra };
+function getStoredToken() {
+  try { return localStorage.getItem("catazo_token") || ""; } catch (_) { return ""; }
 }
-
 async function api(url, options = {}) {
-  const headers = getAuthHeaders(options.headers || {});
+  const headers = new Headers(options.headers || {});
+  const token = getStoredToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", "Bearer " + token);
+  }
+  if (state.workspace?.id && !url.startsWith("/account/workspaces") && !url.startsWith("/platform/admin/")) {
+    headers.set("X-Workspace-Id", state.workspace.id);
+  }
   const response = await fetch(API + url, {
-    credentials: "same-origin",
     ...options,
     headers,
+    credentials: options.credentials || "same-origin"
   });
   const type = response.headers.get("content-type") || "";
   let body;
   if (type.includes("application/json")) body = await response.json();
   else body = await response.text();
-  if (!response.ok) {
-    if (response.status === 401) {
-      localStorage.removeItem(TOKEN_KEY);
-    }
-    throw new Error(body?.error || body?.detail || body?.message || "Request failed (" + response.status + ").");
+  if (response.status === 401) {
+    try { localStorage.removeItem("catazo_token"); } catch (_) {}
+    location.replace("/login?next=" + encodeURIComponent(location.pathname + location.search));
+    throw new Error("Session expired. Redirecting to sign in...");
   }
+  if (!response.ok) throw new Error(body?.detail || body?.error || body?.message || "Request failed (" + response.status + ").");
   return body;
+}
+function bindSignOutButton(button) {
+  if (!button || button.dataset.signOutBound === "true") return;
+  button.dataset.signOutBound = "true";
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    const label = button.querySelector("[data-sign-out-label]");
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    if (label) label.textContent = "Signing out…";
+    else button.textContent = "Signing out…";
+    try {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+      localStorage.removeItem("catazo_token");
+      localStorage.removeItem("catazo_workspace_id");
+      location.replace("/login");
+    } catch (error) {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+      if (label) label.textContent = "Sign out";
+      else button.textContent = "Sign out";
+      toast(error?.message || "Could not sign out. Please try again.", true);
+    }
+  });
+}
+function setupAccountMenu() {
+  const root = $("#account-menu");
+  const trigger = $("#account-menu-trigger");
+  const panel = $("#account-menu-panel");
+  if (!root || !trigger || !panel) return;
+
+  const email = String(state.member?.email || "").trim();
+  const name = String(state.member?.name || email || "Account").trim();
+  const displayName = name || "Account";
+  const initialsSource = (displayName && displayName !== email ? displayName : email.split("@")[0]) || "A";
+  const parts = initialsSource.split(/[\s._-]+/).filter(Boolean);
+  const initials = (parts.length > 1 ? parts[0][0] + parts[1][0] : initialsSource.slice(0, 2)).toUpperCase();
+
+  $("#account-avatar").textContent = initials || "A";
+  $("#account-menu-avatar").textContent = initials || "A";
+  $("#account-trigger-name").textContent = displayName;
+  $("#account-menu-name").textContent = displayName;
+  $("#account-menu-email").textContent = email;
+  trigger.setAttribute("aria-label", "Account menu for " + displayName);
+  bindSignOutButton($("#sign-out-button"));
+
+  if (trigger.dataset.accountMenuBound === "true") return;
+  trigger.dataset.accountMenuBound = "true";
+  const closeMenu = () => {
+    panel.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+  };
+  trigger.addEventListener("click", () => {
+    const open = panel.hidden;
+    panel.hidden = !open;
+    trigger.setAttribute("aria-expanded", String(open));
+  });
+  document.addEventListener("click", event => {
+    if (!root.contains(event.target)) closeMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !panel.hidden) {
+      closeMenu();
+      trigger.focus();
+    }
+  });
+}
+function updateWorkspaceSwitcher() {
+  setupAccountMenu();
+  const name = $("#workspace-name");
+  const icon = $("#workspace-icon");
+  const select = $("#workspace-switcher");
+  const currentName = state.workspace?.name || "Workspace";
+  if (name) name.textContent = currentName;
+  if (icon) icon.textContent = currentName.trim().charAt(0).toUpperCase() || "W";
+  if (!select) return;
+  select.innerHTML = (state.workspaces || []).map(workspace =>
+    '<option value="' + esc(workspace.id) + '">' + esc(workspace.name) + '</option>'
+  ).join("");
+  select.value = state.workspace?.id || "";
+  select.hidden = (state.workspaces || []).length < 2;
+  select.onchange = () => {
+    const selected = state.workspaces.find(workspace => workspace.id === select.value);
+    if (!selected) return;
+    localStorage.setItem("catazo_workspace_id", selected.id);
+    location.reload();
+  };
 }
 function isTeamAdmin() { return !!state.member && ["owner", "admin"].includes(state.member.role); }
 function canProcess() { return !!state.member && ["owner", "admin", "marketplace_manager"].includes(state.member.role); }
@@ -127,20 +221,39 @@ function teamMarketplaceLogo(market) {
     : `<span class="team-market-fallback ${esc(m.key)}" role="img" aria-label="${esc(m.label)}" title="${esc(m.label)}">${esc(m.short || String(m.label).slice(0,2).toUpperCase())}</span>`;
 }
 function updateNavigationAccess() {
-  const team = $("#team-nav"), activity = $("#activity-nav"), label = $("#team-label"), run = $('[data-view="new-run"]');
-  if (team) team.hidden = !isTeamAdmin();
-  if (activity) activity.hidden = !isTeamAdmin();
-  if (label) label.hidden = !isTeamAdmin();
-  if (run) run.hidden = !canProcess();
+  const access = {
+    teamAdmin: isTeamAdmin(),
+    canProcess: canProcess(),
+    platformAdmin: state.platformAdmin === true
+  };
+  if (window.CatazoSidebar && typeof window.CatazoSidebar.setAccess === "function") {
+    window.CatazoSidebar.setAccess(access);
+    return;
+  }
+  // Defensive fallback while the shared sidebar component is loading.
+  const team = $("#team-nav"), activity = $("#activity-nav"), label = $("#team-label");
+  const platformGroup = $("#platform-admin-group"), platformNav = $("#platform-admin-nav"), platformLabel = $("#platform-admin-label");
+  if (team) team.hidden = !access.teamAdmin;
+  if (activity) activity.hidden = !access.teamAdmin;
+  if (label) label.hidden = !access.teamAdmin;
+  if (platformGroup) platformGroup.hidden = !access.platformAdmin;
+  if (platformNav) platformNav.hidden = !access.platformAdmin;
+  if (platformLabel) platformLabel.hidden = !access.platformAdmin;
 }
 function setView(view) {
   if (view === "team" || view === "activity") {
     if (!isTeamAdmin()) return toast("Only workspace Owners and Admins can open this section.", true);
   }
+  if ((view === "platform-admin" || view === "platform-plans") && !state.platformAdmin) return toast("Platform Admin access is required.", true);
   if (view === "new-run" && !canProcess()) return toast("Your role is read-only for catalog processing.", true);
   state.view = view;
-  $$(".nav-item").forEach(btn => btn.classList.toggle("active", btn.dataset.view === view));
-  const labels = { overview: "Overview", "new-run": "New conversion", templates: "Marketplace templates", history: "Manage catalogs", team: "Team & Access", activity: "Activity log" };
+  updateNavigationAccess();
+  if (window.CatazoSidebar && typeof window.CatazoSidebar.setActive === "function") {
+    window.CatazoSidebar.setActive(view);
+  } else {
+    $$(".nav-item").forEach(btn => btn.classList.toggle("active", btn.dataset.view === view));
+  }
+  const labels = { overview: "Overview", "new-run": "New conversion", templates: "Marketplace templates", history: "Manage catalogs", team: "Team & Access", activity: "Activity log", "platform-admin": "Platform Admin", "platform-plans": "Plans & Billing" };
   $("#crumb-current").textContent = labels[view] || "Workspace";
   if (view === "overview") renderOverview();
   if (view === "new-run") renderWizard();
@@ -148,6 +261,8 @@ function setView(view) {
   if (view === "history") renderHistory();
   if (view === "team") renderTeam();
   if (view === "activity") renderActivity();
+  if (view === "platform-admin") renderPlatformAdmin();
+  if (view === "platform-plans" && typeof window.renderPlatformPlans === "function") window.renderPlatformPlans();
 }
 function setPageHeading(eyebrow, title, subtitle, action = "") {
   return `<div class="section-headline">
@@ -422,6 +537,7 @@ function openTeamModal(id = "", seed = null) {
 }
 
 async function renderActivity() {
+  if (typeof window.renderActivityEnhanced === "function") return window.renderActivityEnhanced();
   $("#view").innerHTML = `
     ${setPageHeading("WORKSPACE ADMINISTRATION", "Activity log", "A record of teammate changes, catalog uploads, exports and template updates.")}
     <section class="panel activity-panel"><div class="panel-pad"><div id="activity-feed"><div class="loading-state">Loading activity…</div></div></div></section>
@@ -711,16 +827,17 @@ function guessSourceIndex(target, sourceHeaders) {
 }
 async function loadTemplateForMapping(template) {
   if (state.templateCache[template.id]) return state.templateCache[template.id];
+  const reqHeaders = {};
+  const token = getStoredToken();
+  if (token) reqHeaders["Authorization"] = "Bearer " + token;
+  if (state.workspace?.id) reqHeaders["X-Workspace-Id"] = state.workspace.id;
   const response = await fetch(API + "/templates/" + template.id, {
     credentials: "same-origin",
-    headers: getAuthHeaders(),
+    headers: reqHeaders
   });
   if (!response.ok) {
     let msg = "Could not read template workbook.";
-    try {
-      const errBody = await response.json();
-      msg = errBody.error || errBody.detail || msg;
-    } catch (_) {}
+    try { const errBody = await response.json(); msg = errBody.detail || errBody.error || msg; } catch (_) {}
     throw new Error(msg);
   }
   const bytes = await response.arrayBuffer();
@@ -898,16 +1015,17 @@ function extFromType(type, url) {
   return ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" }[type] || "jpg");
 }
 async function fetchImage(url) {
+  const headers = {};
+  const token = getStoredToken();
+  if (token) headers["Authorization"] = "Bearer " + token;
+  if (state.workspace?.id) headers["X-Workspace-Id"] = state.workspace.id;
   const response = await fetch(API + "/image-proxy?url=" + encodeURIComponent(url), {
     credentials: "same-origin",
-    headers: getAuthHeaders(),
+    headers
   });
   if (!response.ok) {
     let message = "Image download failed";
-    try {
-      const errBody = await response.json();
-      message = errBody.error || errBody.detail || message;
-    } catch (_) {}
+    try { const errBody = await response.json(); message = errBody.detail || errBody.error || message; } catch (_) {}
     throw new Error(message);
   }
   return { blob: await response.blob(), type: response.headers.get("content-type") || "image/jpeg" };
@@ -1030,21 +1148,40 @@ async function runExport() {
       })
     });
     await refreshData();
+    let archivedReport = null;
+    let archiveError = "";
+    try {
+      updateProgress(97, "Saving your report", "Adding this ZIP package to the workspace report archive.");
+      const reportForm = new FormData();
+      reportForm.append("catalog_run_id", run.id);
+      reportForm.append("file", blob, fileName);
+      const archived = await api("/reports", { method:"POST", body:reportForm });
+      archivedReport = archived.report || null;
+    } catch (saveError) {
+      archiveError = saveError.message || "The report could not be saved to the archive.";
+      console.warn("Report archive save failed:", saveError);
+    }
     updateProgress(100, "Your export is ready", "All configured marketplace workbooks have been generated.");
-    $("#export-result").innerHTML = `<div class="file-summary" style="margin-top:15px"><div class="file-symbol">✓</div><div class="file-details"><b>Marketplace package generated</b><small>${state.sourceRows.length} product rows · ${manifest.length} workbooks · ${imageResult.success} images saved · ${imageResult.failed} image errors</small></div><button class="btn btn-primary" id="download-export">Download ZIP ↓</button></div><div class="alert alert-info" style="margin-top:10px">Review the generated workbooks before marketplace upload. This prototype currently performs header-based field mapping; marketplace-specific conditional logic and approved dropdown-value validation will be added using your operator-approved reference outputs.</div>`;
+    const archiveStatus = archivedReport
+      ? '<div class="alert alert-info" style="margin-top:10px">Saved to Report downloads · available until ' + fmtDate(archivedReport.expires_at) + '.</div>'
+      : '<div class="alert alert-info" style="margin-top:10px">The ZIP is ready in this browser, but it could not be added to Report downloads. Download it now to keep a copy. ' + esc(archiveError) + '</div>';
+    $("#export-result").innerHTML = `<div class="file-summary" style="margin-top:15px"><div class="file-symbol">✓</div><div class="file-details"><b>Marketplace package generated</b><small>${state.sourceRows.length} product rows · ${manifest.length} workbooks · ${imageResult.success} images saved · ${imageResult.failed} image errors</small></div><button class="btn btn-primary" id="download-export">Download ZIP ↓</button></div>` + archiveStatus + '<div class="alert alert-info" style="margin-top:10px">Review the generated workbooks before marketplace upload. Marketplace publishing is not enabled in this release.</div>';
     $("#download-export").addEventListener("click", async () => {
-      downloadBlob(state.exportBlob, state.exportName);
-      if (state.createdRun?.id) {
-        try {
-          await api("/activity", {
-            method:"POST",
-            headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({action:"catalog_export_downloaded", entity_id:state.createdRun.id})
-          });
-        } catch (_) {}
+      const button = $("#download-export");
+      if (button) button.disabled = true;
+      try {
+        if (archivedReport?.id && window.CatazoBilling?.downloadReport) {
+          await window.CatazoBilling.downloadReport(archivedReport.id);
+        } else {
+          downloadBlob(state.exportBlob, state.exportName);
+        }
+      } catch (downloadError) {
+        toast(downloadError.message || "The ZIP could not be downloaded.", true);
+      } finally {
+        if (button) button.disabled = false;
       }
     });
-    toast("Marketplace export generated successfully.");
+    toast(archivedReport ? "Marketplace export generated and saved to Report downloads." : "Marketplace export generated. Download it now to keep a copy.");
   } catch (error) {
     console.error(error);
     toast(error.message || "Export failed.", true);
@@ -1241,6 +1378,7 @@ document.addEventListener("click", event => {
 });
 document.addEventListener("input", event => {
   if (event.target.id === "template-search") state.templateSearchDraft = event.target.value;
+  if (event.target.id === "platform-admin-search") applyPlatformAdminSearch(event.target.value);
 });
 document.addEventListener("change", async event => {
   if (event.target.id === "template-market-filter") state.templateMarketplaceDraft = event.target.value;
@@ -1295,43 +1433,170 @@ document.addEventListener("drop", async event => {
   }
 });
 
-async function signOutWorkspace() {
+function applyPlatformAdminSearch(value = "") {
+  const term = String(value || "").trim().toLowerCase();
+  const wraps = $$("#platform-admin-content .platform-admin-table-wrap");
+  wraps.forEach(wrap => {
+    const rows = $$("tr[data-admin-search]", wrap);
+    let visible = 0;
+    rows.forEach(row => {
+      const show = !term || String(row.dataset.adminSearch || "").includes(term);
+      row.hidden = !show;
+      if (show) visible++;
+    });
+    const empty = $(".platform-admin-filter-empty", wrap);
+    if (empty) empty.hidden = visible > 0;
+  });
+}
+
+async function renderPlatformAdmin() {
+  $("#view").innerHTML = `
+    ${setPageHeading("PLATFORM ADMINISTRATION", "Platform Admin", "A platform-wide view of Catazo customer accounts, workspaces and product activity.")}
+    <div id="platform-admin-content"><div class="loading-state"><span class="spinner"></span>Loading platform data…</div></div>
+  `;
+
   try {
-    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
-  } catch (_) {}
-  localStorage.removeItem(TOKEN_KEY);
-  location.replace("/login.html");
+    const data = await api("/platform/admin/overview");
+    if (state.view !== "platform-admin") return;
+    state.platformAdminData = data;
+    const summary = data.summary || {};
+    const number = value => Number(value || 0).toLocaleString("en-IN");
+    const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
+    const users = Array.isArray(data.users) ? data.users : [];
+
+    const workspaceRows = workspaces.length ? workspaces.map(item => {
+      const search = [item.name, item.owner_email, item.id, item.plan_name].join(" ").toLowerCase();
+      return `<tr data-admin-search="${esc(search)}">
+        <td><span class="platform-table-primary">${esc(item.name || "Unnamed workspace")}</span><small class="platform-table-muted">${esc(item.id)}</small></td>
+        <td>${esc(item.owner_email || "—")}</td>
+        <td>${esc(item.plan_name || "No plan")}</td>
+        <td><b>${number(item.active_members)}</b><small class="platform-table-muted">${number(item.pending_invitations)} pending invite(s)</small></td>
+        <td>${number(item.catalog_runs)}</td>
+        <td>${fmtDate(item.created_at)}</td>
+      </tr>`;
+    }).join("") : '<tr><td colspan="6" class="platform-table-empty">No customer workspaces yet.</td></tr>';
+
+    const userRows = users.length ? users.map(item => {
+      const search = [item.full_name, item.email, item.workspace_names, item.primary_workspace_name, item.plan_name].join(" ").toLowerCase();
+      const verified = !!item.email_verified_at;
+      const accountStatus = item.account_status || "active";
+      const paused = accountStatus !== "active";
+      const action = paused ? "resume" : "pause";
+      const actionLabel = paused ? "Resume account" : "Pause account";
+      const actionTitle = paused ? "Restore this customer's Catazo access" : "Temporarily stop this customer's Catazo access";
+      return `<tr data-admin-search="${esc(search)}">
+        <td><span class="platform-table-primary">${esc(item.full_name || item.email)}</span><small class="platform-table-muted">${esc(item.id)}</small></td>
+        <td><span class="platform-table-primary">${esc(item.email)}</span><small class="platform-table-muted">${number(item.workspace_count)} workspace(s) · ${number(item.active_memberships)} active membership(s)</small></td>
+        <td>${esc(item.primary_workspace_name || item.workspace_names || "No active workspace")}</td>
+        <td><span class="platform-plan-label">${esc(item.plan_name || "No plan")}</span></td>
+        <td>${fmtDate(item.created_at)}</td>
+        <td><span class="platform-account-status ${verified ? "verified" : "pending"}">${verified ? "Verified" : "Unverified"}</span></td>
+        <td><span class="platform-lifecycle-status ${esc(accountStatus)}">${esc(accountStatus)}</span></td>
+        <td><button type="button" class="platform-account-action ${paused ? "resume" : "pause"}" data-customer-account-action="${action}" data-customer-id="${esc(item.id)}" data-customer-email="${esc(item.email)}" title="${actionTitle}">${actionLabel}</button></td>
+      </tr>`;
+    }).join("") : '<tr><td colspan="8" class="platform-table-empty">No customer accounts yet.</td></tr>';
+
+    $("#platform-admin-content").innerHTML = `
+      <div class="platform-admin-toolbar">
+        <div><span class="platform-admin-kicker">CUSTOMER DIRECTORY</span><small>Search across workspaces and registered accounts.</small></div>
+        <input id="platform-admin-search" type="search" placeholder="Search company, owner or email…" aria-label="Search workspaces and customer accounts">
+      </div>
+      <div class="platform-admin-stats">
+        <article class="platform-admin-stat"><span>Customer accounts</span><strong>${number(summary.total_accounts)}</strong><small>${number(summary.verified_accounts)} verified email(s)</small></article>
+        <article class="platform-admin-stat"><span>Workspaces</span><strong>${number(summary.total_workspaces)}</strong><small>Across the Catazo platform</small></article>
+        <article class="platform-admin-stat"><span>Active memberships</span><strong>${number(summary.active_memberships)}</strong><small>People with workspace access</small></article>
+        <article class="platform-admin-stat"><span>Pending invitations</span><strong>${number(summary.pending_invitations)}</strong><small>Awaiting acceptance</small></article>
+        <article class="platform-admin-stat"><span>Catalog runs</span><strong>${number(summary.total_catalog_runs)}</strong><small>Recorded across workspaces</small></article>
+      </div>
+      <section class="panel platform-admin-panel">
+        <div class="platform-admin-panel-head"><div><h2>Customer accounts</h2><p>Registered users, workspace plan, sign-up date and access controls.</p></div><span class="platform-admin-count">${number(summary.total_accounts)} total</span></div>
+        <div class="table-wrap platform-admin-table-wrap">
+          <table class="data-table platform-admin-table"><thead><tr><th>Name</th><th>Account</th><th>Workspace</th><th>Plan</th><th>Joined</th><th>Email status</th><th>Access</th><th>Actions</th></tr></thead><tbody>${userRows}</tbody></table>
+          <div class="platform-admin-filter-empty" hidden>No customer accounts match your search.</div>
+        </div>
+        <div class="platform-admin-footnote">Showing the latest ${number(users.length)} of up to ${number(data.limits?.users || 100)} accounts. Pause and resume actions are recorded in Platform Admin audit history; customer records are retained.</div>
+      </section>
+      <section class="panel platform-admin-panel">
+        <div class="platform-admin-panel-head"><div><h2>Customer workspaces</h2><p>Workspace ownership, subscribed plan, team size and catalog activity.</p></div><span class="platform-admin-count">${number(summary.total_workspaces)} total</span></div>
+        <div class="table-wrap platform-admin-table-wrap">
+          <table class="data-table platform-admin-table"><thead><tr><th>Workspace</th><th>Owner</th><th>Plan</th><th>Team</th><th>Catalog runs</th><th>Created</th></tr></thead><tbody>${workspaceRows}</tbody></table>
+          <div class="platform-admin-filter-empty" hidden>No workspaces match your search.</div>
+        </div>
+        <div class="platform-admin-footnote">Showing the latest ${number(workspaces.length)} of up to ${number(data.limits?.workspaces || 100)} workspaces.</div>
+      </section>
+    `;
+    $("#platform-admin-search")?.addEventListener("input", event => applyPlatformAdminSearch(event.target.value));
+    $("#platform-admin-content")?.addEventListener("click", async event => {
+      const action = event.target.closest("[data-customer-account-action]");
+      if (!action) return;
+      const operation = action.dataset.customerAccountAction;
+      const email = action.dataset.customerEmail || "this customer";
+      const message = operation === "pause"
+        ? "Pause " + email + "? This will block their access to all Catazo workspaces. Their records and billing history will be preserved."
+        : "Resume " + email + "? This will restore their Catazo workspace access.";
+      if (!confirm(message)) return;
+      action.disabled = true;
+      try {
+        await api("/platform/admin/users/" + encodeURIComponent(action.dataset.customerId), {
+          method:"PUT",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({ action:operation, reason:operation === "pause" ? "Paused by Platform Admin" : "Reactivated by Platform Admin" })
+        });
+        toast(operation === "pause" ? "Customer account paused." : "Customer account resumed.");
+        await renderPlatformAdmin();
+      } catch(error) {
+        toast(error.message || "Could not update this customer account.", true);
+        action.disabled = false;
+      }
+    });
+  } catch (error) {
+    const content = $("#platform-admin-content");
+    if (content) content.innerHTML = '<div class="alert alert-error">' + esc(error.message || "Could not load Platform Admin data.") + '</div>';
+  }
 }
 
 function renderAccessDenied(message) {
-  $("#view").innerHTML = '<section class="access-denied"><div class="access-denied-mark">!</div><div class="eyebrow">WORKSPACE ACCESS</div><h1>Access not available</h1><p>' + esc(message || "This email is not part of the Email Fashion workspace.") + '</p><p>Ask the workspace Owner or Admin to invite your work email and assign your role and marketplaces.</p><button class="btn btn-secondary" id="sign-out-access">Sign out</button></section>';
-  $("#sign-out-access")?.addEventListener("click", signOutWorkspace);
+  $("#view").innerHTML = '<section class="access-denied"><div class="access-denied-mark">!</div><div class="eyebrow">WORKSPACE ACCESS</div><h1>Access not available</h1><p>' + esc(message || "This account does not have access to the selected Catazo workspace.") + '</p><p>Ask the workspace Owner or Admin to invite your verified work email, or sign in with a different account.</p><button class="btn btn-secondary" id="sign-out-access">Sign out</button></section>';
+  bindSignOutButton($("#sign-out-access"));
 }
-
-$("#sign-out-btn")?.addEventListener("click", signOutWorkspace);
 
 (async function init() {
   try {
-    const meRes = await fetch("/auth/me", {
-      credentials: "same-origin",
-      headers: getAuthHeaders(),
-    });
+    const authHeaders = { "Accept": "application/json" };
+    const token = getStoredToken();
+    if (token) authHeaders["Authorization"] = "Bearer " + token;
+    const meRes = await fetch("/auth/me", { credentials: "same-origin", headers: authHeaders });
     if (!meRes.ok) {
-      localStorage.removeItem(TOKEN_KEY);
       const next = location.pathname + location.search;
-      location.replace("/login.html?next=" + encodeURIComponent(next || "/"));
+      location.replace("/login?next=" + encodeURIComponent(next || "/"));
       return;
     }
-    try {
-      await fetch(API + "/account/bootstrap", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: getAuthHeaders(),
-      });
-    } catch (_) {}
+
+    // Load all memberships first; the selected id is only a preference.
+    // Every API call still verifies membership server-side.
+    const membershipList = await api("/account/workspaces");
+    state.workspaces = Array.isArray(membershipList.workspaces) ? membershipList.workspaces : [];
+    if (!state.workspaces.length) {
+      location.replace("/onboarding.html");
+      return;
+    }
+
+    const preferredId = localStorage.getItem("catazo_workspace_id");
+    const selected = state.workspaces.find(item => item.id === preferredId) || state.workspaces[0];
+    state.workspace = { id:selected.id, name:selected.name };
+    localStorage.setItem("catazo_workspace_id", selected.id);
+
     const account = await api("/account/me");
     state.member = account.member;
     state.workspace = account.workspace;
+    try {
+      const platformAccess = await api("/platform/admin/me");
+      state.platformAdmin = platformAccess.is_platform_admin === true;
+    } catch (platformAccessError) {
+      console.warn("Platform Admin access check unavailable:", platformAccessError);
+      state.platformAdmin = false;
+    }
+    updateWorkspaceSwitcher();
     updateNavigationAccess();
     await refreshData();
     // Use the final routed Overview renderer on first load, matching sidebar navigation.

@@ -1,20 +1,24 @@
-"""Router for two-stage SKU image inspection, AI generation, approval, and direct processed-file updates."""
+"""Router for two-stage SKU image inspection, AI generation, Workspace Media Studio, and image proxy."""
 
 import hashlib
+import io
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
 from config import config
 from workflow.database import DatabaseInterface
 from workflow.image_pipeline import SKUImageGenerationService
+from workflow.image_pipeline.pipeline import download_public_https_image
 from workflow.routers.dependencies import (
     get_current_user,
     get_db_service,
     get_image_service,
+    get_optional_workspace_id,
+    raise_workspace_http_error,
 )
 from workflow.routers.schemas import (
     ApproveSKUImagesRequest,
@@ -23,9 +27,11 @@ from workflow.routers.schemas import (
     SKUImageOptionResponse,
     StagedSKUImagesResponse,
 )
-from workflow.schemas import ProcessedFileRecord, UserRecord
+from workflow.schemas import ProcessedFileRecord, UserRecord, WorkspaceError
 
-router = APIRouter(prefix="/images", tags=["Image Generation"])
+router = APIRouter(tags=["Image Generation & Media Studio"])
+images_router = APIRouter(prefix="/images")
+studio_router = APIRouter(prefix="/api")
 
 
 def _file_digest_and_size(path: Path) -> Tuple[str, int]:
@@ -67,7 +73,7 @@ def _resolve_processed_file(
     )
 
 
-@router.get(
+@images_router.get(
     "/sku/{sku_id}",
     response_model=List[SKUImageOptionResponse],
     summary="Inspect image URLs present in the final processed file for a given SKU",
@@ -106,7 +112,7 @@ def list_sku_images(
     ]
 
 
-@router.post(
+@images_router.post(
     "/generate",
     response_model=StagedSKUImagesResponse,
     summary="Generate staged angle images from a processed file (persisted in DB awaiting approval)",
@@ -169,7 +175,7 @@ def generate_sku_angles(
     )
 
 
-@router.get(
+@images_router.get(
     "/batches/{batch_id}/previews/{angle}",
     summary="Fetch a staged preview image owned by the user before approval",
 )
@@ -195,7 +201,7 @@ def get_staged_preview(
     return FileResponse(preview_path, media_type="image/png")
 
 
-@router.post(
+@images_router.post(
     "/approve",
     response_model=ApproveSKUImagesResponse,
     summary="Host ONLY approved angles, update the final processed file directly, and record provenance",
@@ -287,3 +293,274 @@ def approve_and_publish_sku_images(
         generated_urls=result.generated_urls,
         updated_template_path=result.updated_template_path,
     )
+
+
+# --- Workspace Media Studio & Image Proxy (/api/media*, /api/image-proxy) ---
+
+
+@studio_router.get("/media", summary="List Media Studio assets or return aggregated media summary")
+def list_or_summarize_media(
+    summary: Optional[str] = Query(default=None),
+    product_id: Optional[str] = Query(default=None),
+    unassigned: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(120, ge=1, le=400),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        if summary == "1":
+            return db.get_media_summary(
+                user, date_from=date_from, date_to=date_to, workspace_id=workspace_id
+            )
+        assets = db.list_media_assets(
+            user=user,
+            product_id=product_id,
+            unassigned=(unassigned == "1"),
+            status_filter=status_filter,
+            limit=limit,
+            workspace_id=workspace_id,
+        )
+        return {"assets": assets}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.get("/media/lookup", summary="Search SKU listings inside workspace for Media Studio")
+def lookup_media_sku(
+    q: str = Query(""),
+    marketplace_key: Optional[str] = Query(default=None),
+    run_id: Optional[str] = Query(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {
+            "matches": db.lookup_media_targets(
+                user=user,
+                query=q,
+                marketplace_key=marketplace_key,
+                run_id=run_id,
+                workspace_id=workspace_id,
+            )
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.post(
+    "/media/pull",
+    status_code=status.HTTP_201_CREATED,
+    summary="Pull a public image URL into workspace Media Studio storage",
+)
+def pull_media_from_url(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image URL is required.")
+    try:
+        data, content_type, ext = download_public_https_image(url)
+        sku = str(payload.get("sku") or "").strip()
+        role = str(payload.get("view_key") or payload.get("role") or "main").strip()
+        asset = db.create_media_asset(
+            user=user,
+            file_name=f"{sku or 'pulled'}_{role}{ext}",
+            mime_type=content_type,
+            image_data=data,
+            sku=sku,
+            product_id=payload.get("product_id"),
+            variant_id=payload.get("variant_id"),
+            role=role,
+            source="url_pull",
+            source_url=url,
+            status="approved",
+            workspace_id=workspace_id,
+        )
+        return {"asset": asset, "assets": [asset]}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.post(
+    "/media/upload",
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload one or more source images to Media Studio",
+)
+async def upload_media_assets(
+    files: Optional[List[UploadFile]] = File(default=None),
+    file: Optional[UploadFile] = File(default=None),
+    product_id: Optional[str] = Form(default=None),
+    variant_id: Optional[str] = Form(default=None),
+    sku: Optional[str] = Form(default=""),
+    role: Optional[str] = Form(default="main"),
+    view_key: Optional[str] = Form(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    uploads = list(files or [])
+    if file is not None:
+        uploads.append(file)
+    if not uploads:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload at least one image file.",
+        )
+
+    created = []
+    chosen_role = str(view_key or role or "main").strip()
+    try:
+        for up in uploads[:8]:
+            raw = await up.read()
+            if len(raw) > 8 * 1024 * 1024:
+                raise WorkspaceError(400, f"{up.filename} exceeds 8 MB size limit.")
+            asset = db.create_media_asset(
+                user=user,
+                file_name=up.filename or "upload.jpg",
+                mime_type=up.content_type or "image/jpeg",
+                image_data=raw,
+                sku=str(sku or ""),
+                product_id=product_id,
+                variant_id=variant_id,
+                role=chosen_role,
+                source="upload",
+                status="approved",
+                workspace_id=workspace_id,
+            )
+            created.append(asset)
+        return {"assets": created, "asset": created[0] if created else None}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.post(
+    "/media/generate",
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate an AI camera-angle draft from a Media Studio asset",
+)
+def generate_media_studio_angle(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+    service: SKUImageGenerationService = Depends(get_image_service),
+):
+    asset_id = str(payload.get("asset_id") or "").strip()
+    view_key = str(payload.get("view_key") or payload.get("angle") or "side").strip()
+    if not asset_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="asset_id is required.")
+
+    try:
+        src = db.get_media_asset(user=user, asset_id=asset_id, workspace_id=workspace_id)
+        pil_img = service.pipeline.generator.generate_angle(
+            source_image=src["image_data"],
+            angle=view_key,
+            product_context=payload.get("product_context"),
+            aspect_ratio=payload.get("aspect_ratio"),
+        )
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        created = db.create_media_asset(
+            user=user,
+            file_name=f"{src.get('sku') or 'ai'}_{view_key}.png",
+            mime_type="image/png",
+            image_data=buf.getvalue(),
+            sku=str(src.get("sku") or payload.get("sku") or ""),
+            product_id=src.get("product_id") or payload.get("product_id"),
+            variant_id=src.get("variant_id") or payload.get("variant_id"),
+            role=view_key,
+            source="ai_generated",
+            source_url=src.get("asset_url") or "",
+            status="pending_review",
+            workspace_id=workspace_id,
+        )
+        return {"asset": created}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI image generation failed: {exc}",
+        ) from exc
+
+
+@studio_router.post("/media/review", summary="Approve or reject Media Studio assets")
+def review_media_studio_assets(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        updated = db.review_media_assets(
+            user=user,
+            asset_ids=list(payload.get("asset_ids") or []),
+            review_status=str(payload.get("review_status") or "approved"),
+            workspace_id=workspace_id,
+        )
+        return {"updated": len(updated), "assets": updated}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.post("/media/assign", summary="Attach approved Media Studio assets to a SKU product")
+def assign_media_studio_assets(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        attached = db.assign_media_assets(
+            user=user,
+            asset_ids=list(payload.get("asset_ids") or []),
+            product_id=str(payload.get("product_id") or payload.get("variant_id") or ""),
+            variant_id=payload.get("variant_id"),
+            marketplace_key=payload.get("marketplace_key"),
+            workspace_id=workspace_id,
+        )
+        return {"attached": len(attached), "assets": attached}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.get("/media/files/{asset_id}", summary="Serve Media Studio asset bytes for workspace member")
+def get_media_studio_file(
+    asset_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        asset = db.get_media_asset(user=user, asset_id=asset_id, workspace_id=workspace_id)
+        return Response(
+            content=asset["image_data"],
+            media_type=asset.get("mime_type") or "image/jpeg",
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@studio_router.get("/image-proxy", summary="Safely proxy a public HTTPS image URL for browser ZIP export")
+def proxy_public_image(
+    url: str = Query(...),
+    _: UserRecord = Depends(get_current_user),
+):
+    try:
+        data, content_type, _ = download_public_https_image(url)
+        return Response(content=data, media_type=content_type)
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+router.include_router(images_router)
+router.include_router(studio_router)

@@ -1,13 +1,18 @@
-"""Router for marketplace credential management and automated catalog uploads."""
+"""Router for marketplace credential management, workspace seller accounts, and automated uploads."""
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
 from workflow.database import DatabaseInterface
 from workflow.marketplace_upload import MarketplaceUploaderFactory
-from workflow.routers.dependencies import get_current_user, get_db_service
+from workflow.routers.dependencies import (
+    get_current_user,
+    get_db_service,
+    get_optional_workspace_id,
+    raise_workspace_http_error,
+)
 from workflow.routers.schemas import (
     CredentialFieldResponse,
     MarketplaceAccountResponse,
@@ -16,9 +21,10 @@ from workflow.routers.schemas import (
     MarketplaceUploadResponse,
     SaveMarketplaceCredentialsRequest,
 )
-from workflow.schemas import MarketplaceUploadRecord, UserRecord
+from workflow.schemas import MarketplaceUploadRecord, UserRecord, WorkspaceError
 
-router = APIRouter(prefix="/marketplaces", tags=["Marketplace Upload"])
+router = APIRouter(tags=["Marketplace Upload"])
+mp_router = APIRouter(prefix="/marketplaces")
 
 
 def _to_upload_response(record: MarketplaceUploadRecord) -> MarketplaceUploadResponse:
@@ -35,7 +41,7 @@ def _to_upload_response(record: MarketplaceUploadRecord) -> MarketplaceUploadRes
     )
 
 
-@router.get(
+@mp_router.get(
     "",
     response_model=List[MarketplaceInfoResponse],
     summary="List supported marketplaces and required credential fields",
@@ -60,7 +66,7 @@ def list_supported_marketplaces(
     return items
 
 
-@router.post(
+@mp_router.post(
     "/credentials",
     response_model=MarketplaceAccountResponse,
     status_code=status.HTTP_201_CREATED,
@@ -92,7 +98,7 @@ def save_credentials(
     )
 
 
-@router.get(
+@mp_router.get(
     "/credentials",
     response_model=List[MarketplaceAccountResponse],
     summary="List saved marketplace seller accounts (secrets remain encrypted)",
@@ -115,7 +121,7 @@ def list_credentials(
     ]
 
 
-@router.delete(
+@mp_router.delete(
     "/credentials/{marketplace}",
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Delete saved marketplace credentials",
@@ -138,7 +144,7 @@ def delete_credentials(
         )
 
 
-@router.post(
+@mp_router.post(
     "/upload",
     response_model=MarketplaceUploadResponse,
     summary="Upload a stored final processed Excel file to a chosen marketplace",
@@ -225,7 +231,7 @@ def upload_to_marketplace(
     return _to_upload_response(updated)
 
 
-@router.get(
+@mp_router.get(
     "/uploads",
     response_model=List[MarketplaceUploadResponse],
     summary="List marketplace upload history",
@@ -241,7 +247,7 @@ def list_uploads(
     return [_to_upload_response(r) for r in rows]
 
 
-@router.get(
+@mp_router.get(
     "/uploads/{upload_id}/status",
     response_model=MarketplaceUploadResponse,
     summary="Refresh and return status of a marketplace upload",
@@ -282,3 +288,66 @@ def refresh_upload_status(
         raw_response=result.raw_response,
     )
     return _to_upload_response(updated)
+
+
+# --- Workspace Marketplace Seller Accounts (/api/marketplace-accounts) ---
+ws_accounts_router = APIRouter(prefix="/api")
+
+
+@ws_accounts_router.get("/marketplace-accounts", summary="List workspace marketplace seller accounts")
+def list_ws_marketplace_accounts(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {"accounts": db.list_workspace_marketplace_accounts(user, workspace_id=workspace_id)}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@ws_accounts_router.post(
+    "/marketplace-accounts",
+    status_code=status.HTTP_201_CREATED,
+    summary="Save a workspace marketplace seller account setup record",
+)
+def save_ws_marketplace_account(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        account = db.save_workspace_marketplace_account(
+            user=user,
+            marketplace=str(payload.get("marketplace_key") or payload.get("marketplace") or ""),
+            account_name=str(payload.get("account_name") or ""),
+            seller_id=str(payload.get("seller_identifier") or payload.get("seller_id") or ""),
+            credentials=payload.get("credentials"),
+            metadata=payload.get("metadata"),
+            workspace_id=workspace_id,
+        )
+        return {"account": account}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@ws_accounts_router.delete("/marketplace-accounts", summary="Delete a workspace marketplace seller account")
+def delete_ws_marketplace_account(
+    account_id: Optional[str] = Query(default=None, alias="id"),
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    target_id = str(account_id or (payload.get("id") if payload else "") or "").strip()
+    try:
+        return db.delete_workspace_marketplace_account(
+            user=user, account_id=target_id, workspace_id=workspace_id
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+router.include_router(mp_router)
+router.include_router(ws_accounts_router)

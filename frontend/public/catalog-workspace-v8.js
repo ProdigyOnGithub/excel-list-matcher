@@ -36,7 +36,12 @@
 
   function v9nav(view, label) {
     state.view = view;
-    $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === view));
+    if (typeof updateNavigationAccess === "function") updateNavigationAccess();
+    if (window.CatazoSidebar && typeof window.CatazoSidebar.setActive === "function") {
+      window.CatazoSidebar.setActive(view);
+    } else {
+      $$(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.view === view));
+    }
     const crumb = $("#crumb-current");
     if (crumb) crumb.textContent = label || view;
   }
@@ -214,6 +219,10 @@
         api("/runs?summary=1" + suffix),
         api("/media?summary=1" + suffix)
       ]);
+      // Platform Admin access is established once during authenticated app startup.
+      // Do not re-fetch it here: an Overview-only refresh could overwrite the
+      // already verified entitlement and hide the shared sidebar entry.
+      updateNavigationAccess();
       const catalogSummary = catalogData.summary || {};
       const mediaStats = mediaData.stats || {};
       const catalogMarkets = catalogData.marketplaces || [];

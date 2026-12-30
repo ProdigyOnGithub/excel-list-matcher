@@ -3,20 +3,19 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from config import BASE_DIR, config
 from workflow.routers import (
     auth_router,
     get_db_service,
-    get_workspace_service,
     image_generation_router,
     marketplace_router,
     matching_router,
-    workspace_router,
 )
+from workflow.schemas import WorkspaceError
 
 FRONTEND_PUBLIC_DIR = BASE_DIR / "frontend" / "public"
 
@@ -30,8 +29,6 @@ async def lifespan(_: FastAPI):
     if config.credentials_encryption_key and config.resolved_database_url:
         db = get_db_service()
         db.init_schema()
-        ws = get_workspace_service()
-        ws.init_schema()
 
     yield
 
@@ -39,6 +36,13 @@ async def lifespan(_: FastAPI):
 def create_app(frontend_dir: Path = FRONTEND_PUBLIC_DIR) -> FastAPI:
     """Create and configure the FastAPI application with all API routers and static UI."""
     application = FastAPI(title="Excel Matcher API", lifespan=lifespan)
+
+    @application.exception_handler(WorkspaceError)
+    def workspace_error_handler(_: Request, exc: WorkspaceError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.message, "error": exc.message},
+        )
 
     @application.get("/health", tags=["Health"])
     def health_check():
@@ -48,10 +52,10 @@ def create_app(frontend_dir: Path = FRONTEND_PUBLIC_DIR) -> FastAPI:
     application.include_router(matching_router)
     application.include_router(image_generation_router)
     application.include_router(marketplace_router)
-    application.include_router(workspace_router)
 
     if frontend_dir.is_dir():
         login_html = frontend_dir / "login.html"
+        onboarding_html = frontend_dir / "onboarding.html"
         index_html = frontend_dir / "index.html"
         handoff_html = frontend_dir / "handoff" / "index.html"
 
@@ -59,6 +63,15 @@ def create_app(frontend_dir: Path = FRONTEND_PUBLIC_DIR) -> FastAPI:
             @application.get("/login", include_in_schema=False)
             def serve_login():
                 return FileResponse(login_html)
+
+            @application.get("/login.html", include_in_schema=False)
+            def serve_login_html():
+                return FileResponse(login_html)
+
+        if onboarding_html.is_file():
+            @application.get("/onboarding.html", include_in_schema=False)
+            def serve_onboarding():
+                return FileResponse(onboarding_html)
 
         if handoff_html.is_file():
             @application.get("/handoff", include_in_schema=False)

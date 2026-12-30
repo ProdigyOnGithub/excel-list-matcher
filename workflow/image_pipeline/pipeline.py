@@ -1,16 +1,92 @@
 """Pipeline that downloads a source image, generates requested angles (max 4), and hosts only approved ones."""
 
 import io
+import ipaddress
+import mimetypes
 import re
+import socket
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+import urllib.parse
 import urllib.request
 
 from workflow.image_pipeline.generator_interface import ImageGenerator
 from workflow.image_pipeline.host_interface import ImageHost
-from workflow.schemas import ImageInput
+from workflow.schemas import ImageInput, WorkspaceError
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PILImage
+
+
+def is_blocked_external_url(raw_url: str) -> bool:
+    """Return True if raw_url is not a public HTTP/HTTPS URL or resolves to a non-public IP."""
+    try:
+        parsed = urllib.parse.urlparse(str(raw_url or "").strip())
+    except ValueError:
+        return True
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return True
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local") or host.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return not ip.is_global
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            addr = info[4][0]
+            ip = ipaddress.ip_address(addr.split("%")[0])
+            if not ip.is_global:
+                return True
+    except (socket.gaierror, ValueError):
+        return False
+    return False
+
+
+def download_public_https_image(raw_url: str, max_bytes: int = 8 * 1024 * 1024) -> Tuple[bytes, str, str]:
+    """Download a public image URL safely (SSRF-checked) returning (bytes, content_type, ext)."""
+    cleaned = str(raw_url or "").strip()
+    if is_blocked_external_url(cleaned):
+        raise WorkspaceError(400, "Only public http/https image URLs are allowed.")
+    req = urllib.request.Request(
+        cleaned,
+        headers={
+            "User-Agent": "CatazoCatalogStudio/2.0",
+            "Accept": "image/*,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            final_url = resp.geturl() or cleaned
+            if is_blocked_external_url(final_url):
+                raise WorkspaceError(400, "Redirect target is not a public URL.")
+            content_type = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
+            data = resp.read(max_bytes + 1)
+    except WorkspaceError:
+        raise
+    except Exception as exc:
+        raise WorkspaceError(400, f"Could not fetch image from URL: {exc}") from exc
+
+    if len(data) > max_bytes:
+        raise WorkspaceError(400, "Remote image exceeds 8 MB size limit.")
+    if not content_type.startswith("image/"):
+        guessed, _ = mimetypes.guess_type(cleaned)
+        if guessed and guessed.startswith("image/"):
+            content_type = guessed
+        else:
+            raise WorkspaceError(400, f"Remote resource is not an image ({content_type}).")
+
+    ext_map = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
+    ext = ext_map.get(content_type) or mimetypes.guess_extension(content_type) or ".png"
+    return data, content_type, ext
 
 
 class ImageGenerationPipeline:

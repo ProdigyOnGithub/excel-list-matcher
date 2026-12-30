@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict, Optional
 
-from fastapi import Cookie, Depends, HTTPException, status
+from fastapi import Cookie, Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -25,7 +25,7 @@ from workflow.suggester import (
 )
 from workflow.templates import ExcelWriter, TemplateParser
 from workflow.transforms import create_default_registry
-from workflow.schemas import UserRecord
+from workflow.schemas import UserRecord, WorkspaceError
 
 AUTH_COOKIE_NAME = "catazo_token"
 security = HTTPBearer(auto_error=False)
@@ -37,15 +37,17 @@ def get_db_service() -> DatabaseInterface:
     return PostgresDatabase()
 
 
-@lru_cache(maxsize=1)
-def get_workspace_service():
-    """Return the Catazo WorkspaceService backed by PostgresDatabase's engine."""
-    from workflow.workspace_service import WorkspaceService
+def get_optional_workspace_id(
+    x_workspace_id: Optional[str] = Header(default=None, alias="X-Workspace-Id"),
+) -> Optional[str]:
+    """Read optional active workspace ID header sent by the Catazo web app."""
+    cleaned = str(x_workspace_id or "").strip()
+    return cleaned or None
 
-    db = get_db_service()
-    if not isinstance(db, PostgresDatabase):
-        raise RuntimeError("WorkspaceService requires a PostgresDatabase backend.")
-    return WorkspaceService(engine=db.engine, session_factory=db.SessionLocal)
+
+def raise_workspace_http_error(exc: WorkspaceError) -> None:
+    """Convert domain WorkspaceError into a FastAPI HTTPException."""
+    raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @lru_cache(maxsize=1)

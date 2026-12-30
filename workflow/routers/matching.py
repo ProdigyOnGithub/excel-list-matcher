@@ -1,13 +1,14 @@
 """Router for variable templates, raw files, mapping profiles, Excel processing, and audit lineage."""
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
 import pandas as pd
 
@@ -19,7 +20,9 @@ from workflow.routers.dependencies import (
     get_db_service,
     get_mapping_engine,
     get_mapping_suggester,
+    get_optional_workspace_id,
     get_template_parser,
+    raise_workspace_http_error,
 )
 from workflow.routers.schemas import (
     GeneratedSKUImageResponse,
@@ -39,6 +42,7 @@ from workflow.schemas import (
     RawFileRecord,
     TemplateRecord,
     UserRecord,
+    WorkspaceError,
     validate_mapping_spec,
 )
 from workflow.suggester import MappingSuggester
@@ -558,3 +562,530 @@ def download_processed_file(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         filename=record.filename,
     )
+
+
+# --- Catazo Workspace Catalog, Templates, Runs, Versions, Products & Reports (/api/*) ---
+
+
+def _json_or_default(raw: Optional[str], default: Any) -> Any:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return default
+
+
+def _inspect_uploaded_template(
+    file_data: bytes,
+    file_name: str,
+    sheet_name: Optional[str],
+    header_row: Optional[int],
+    parser: TemplateParser,
+) -> Tuple[str, int, List[str]]:
+    tmp_dir = config.upload_dir / "_inspect"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = tmp_dir / f"{uuid.uuid4().hex}_{Path(file_name or 'tpl.xlsx').name}"
+    try:
+        tmp_path.write_bytes(file_data)
+        suffix = tmp_path.suffix.lower()
+        if suffix == ".csv":
+            df = pd.read_csv(io.BytesIO(file_data), nrows=5, dtype=str)
+            cols = [str(c).strip() for c in df.columns]
+            return "CSV", max(1, int(header_row or 1)), cols
+        parsed = parser.parse(
+            str(tmp_path),
+            sheet_name=sheet_name.strip() if sheet_name and sheet_name.strip() else None,
+            header_row_index=(int(header_row) - 1) if header_row and int(header_row) > 0 else None,
+        )
+        return (
+            parsed.sheet_name or "Sheet1",
+            max(1, int(header_row or (parsed.header_row_index + 1))),
+            list(parsed.target_columns or []),
+        )
+    except Exception:
+        return (sheet_name or "Sheet1", max(1, int(header_row or 1)), [])
+    finally:
+        if tmp_path.is_file():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+@router.get("/api/templates", summary="List workspace marketplace templates")
+def list_ws_templates(
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {"templates": db.list_workspace_templates(user, workspace_id=workspace_id)}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.post(
+    "/api/templates",
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload and register a marketplace Excel/CSV template in the workspace library",
+)
+async def upload_ws_template(
+    file: Optional[UploadFile] = File(default=None),
+    template_file: Optional[UploadFile] = File(default=None),
+    marketplace_key: Optional[str] = Form(default=None),
+    marketplace: Optional[str] = Form(default=None),
+    category: str = Form("Apparel"),
+    template_name: Optional[str] = Form(default=None),
+    name: Optional[str] = Form(default=None),
+    sheet_name: Optional[str] = Form(default=None),
+    header_row: Optional[int] = Form(default=None),
+    data_start_row: Optional[int] = Form(default=None),
+    config_raw: Optional[str] = Form(default=None, alias="config"),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+    parser: TemplateParser = Depends(get_template_parser),
+):
+    upload = file or template_file
+    if upload is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Template file is required."
+        )
+    data = await upload.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Template file exceeds 20 MB limit.",
+        )
+
+    detected_sheet, detected_header, detected_cols = _inspect_uploaded_template(
+        data, upload.filename or "template.xlsx", sheet_name, header_row, parser
+    )
+    cfg_dict = _json_or_default(config_raw, {})
+    if not isinstance(cfg_dict, dict):
+        cfg_dict = {}
+    if detected_cols and "headers" not in cfg_dict:
+        cfg_dict["headers"] = detected_cols
+    cfg_dict.setdefault(
+        "data_start_row", max(detected_header + 1, int(data_start_row or (detected_header + 1)))
+    )
+
+    chosen_name = str(template_name or name or Path(upload.filename or "Template").stem).strip()
+    chosen_mp = str(marketplace_key or marketplace or "custom").strip().lower()
+    try:
+        tpl = db.save_workspace_template(
+            user=user,
+            name=chosen_name,
+            marketplace=chosen_mp,
+            category=category,
+            sheet_name=detected_sheet,
+            header_row=detected_header,
+            file_name=upload.filename or "template.xlsx",
+            file_data=data,
+            config_dict=cfg_dict,
+            workspace_id=workspace_id,
+        )
+        return {"template": tpl}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/templates/{template_id}", summary="Download binary bytes of a workspace template")
+def download_ws_template(
+    template_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        fname, data = db.get_workspace_template_file(
+            user=user, template_id=template_id, workspace_id=workspace_id
+        )
+        media = (
+            "text/csv"
+            if fname.lower().endswith(".csv")
+            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        return Response(
+            content=data,
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.put("/api/templates/{template_id}", summary="Update workspace template settings or column mappings")
+def update_ws_template(
+    template_id: str,
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    cfg_patch = payload.get("config_patch") or payload.get("config")
+    if isinstance(cfg_patch, str):
+        cfg_patch = _json_or_default(cfg_patch, {})
+    if cfg_patch is None:
+        cfg_patch = {}
+    if not isinstance(cfg_patch, dict):
+        cfg_patch = {}
+    if payload.get("data_start_row") is not None:
+        cfg_patch["data_start_row"] = int(payload["data_start_row"])
+
+    raw_hr = payload.get("header_row")
+    parsed_hr = int(raw_hr) if raw_hr not in (None, "") else None
+    try:
+        tpl = db.update_workspace_template(
+            user=user,
+            template_id=template_id,
+            config_dict=cfg_patch or None,
+            name=payload.get("template_name") or payload.get("name"),
+            category=payload.get("category"),
+            sheet_name=payload.get("sheet_name"),
+            header_row=parsed_hr,
+            workspace_id=workspace_id,
+        )
+        return {"template": tpl}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.delete("/api/templates/{template_id}", summary="Delete a workspace template")
+def delete_ws_template(
+    template_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return db.delete_workspace_template(
+            user=user, template_id=template_id, workspace_id=workspace_id
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/runs", summary="List workspace catalog runs or aggregate overview metrics")
+def list_ws_runs(
+    summary: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(50, ge=1, le=300),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return db.list_catalog_runs(
+            user=user,
+            summary_only=(summary == "1"),
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            workspace_id=workspace_id,
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.post("/api/runs", status_code=status.HTTP_201_CREATED, summary="Create a workspace catalog run")
+async def create_ws_run(
+    source_file: Optional[UploadFile] = File(default=None),
+    file: Optional[UploadFile] = File(default=None),
+    catalog_name: Optional[str] = Form(default=None),
+    title: Optional[str] = Form(default=None),
+    marketplace: Optional[str] = Form(default=None),
+    marketplace_key: Optional[str] = Form(default=None),
+    marketplace_keys: Optional[str] = Form(default=None),
+    template_id: Optional[str] = Form(default=None),
+    template_ids: Optional[str] = Form(default=None),
+    source_headers: Optional[str] = Form(default=None),
+    source_rows: Optional[int] = Form(default=0),
+    source_sheet: Optional[str] = Form(default=""),
+    source_filename: Optional[str] = Form(default=""),
+    input_type: Optional[str] = Form(default="raw_catalog"),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    up = source_file or file
+    file_bytes = await up.read() if up else None
+    fname = (up.filename if up and up.filename else source_filename) or ""
+
+    mp_list = _json_or_default(marketplace_keys, [])
+    if not isinstance(mp_list, list):
+        mp_list = []
+    chosen_mp = str(
+        marketplace_key or marketplace or (mp_list[0] if mp_list else "myntra")
+    ).strip().lower()
+
+    tpl_list = _json_or_default(template_ids, [])
+    if not isinstance(tpl_list, list):
+        tpl_list = []
+    chosen_tpl = template_id or (tpl_list[0] if tpl_list else None)
+    headers_list = _json_or_default(source_headers, [])
+    if not isinstance(headers_list, list):
+        headers_list = []
+
+    run_state = {
+        "marketplace_keys": mp_list or [chosen_mp],
+        "template_ids": tpl_list or ([chosen_tpl] if chosen_tpl else []),
+        "source_headers": headers_list,
+        "source_sheet": source_sheet or "",
+        "input_type": input_type or "raw_catalog",
+    }
+    try:
+        run = db.create_catalog_run(
+            user=user,
+            title=str(catalog_name or title or fname or "Catalog Run"),
+            marketplace=chosen_mp,
+            template_id=chosen_tpl,
+            source_file_name=fname,
+            source_row_count=int(source_rows or 0),
+            summary={},
+            state=run_state,
+            source_file_bytes=file_bytes,
+            workspace_id=workspace_id,
+        )
+        return {"run": run}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/runs/{run_id}", summary="Get single catalog run details")
+def get_ws_run(
+    run_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {"run": db.get_catalog_run(user=user, run_id=run_id, workspace_id=workspace_id)}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.put("/api/runs/{run_id}", summary="Update status, counts, or output manifest of a catalog run")
+def update_ws_run(
+    run_id: str,
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {
+            "run": db.update_catalog_run(
+                user=user, run_id=run_id, payload=payload, workspace_id=workspace_id
+            )
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/catalog-versions", summary="List workbook versions or download latest base64 workbook")
+def list_or_download_catalog_versions(
+    run_id: Optional[str] = Query(default=None),
+    download: Optional[str] = Query(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        if download == "1":
+            if not run_id:
+                raise WorkspaceError(400, "run_id is required when download=1.")
+            return db.get_latest_catalog_version_file(
+                user=user, run_id=run_id, workspace_id=workspace_id
+            )
+        return {
+            "versions": db.list_catalog_versions(
+                user=user, run_id=run_id, workspace_id=workspace_id
+            )
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.post(
+    "/api/catalog-versions",
+    status_code=status.HTTP_201_CREATED,
+    summary="Save a new numbered workbook version for a catalog run",
+)
+async def create_catalog_version_endpoint(
+    file: UploadFile = File(...),
+    run_id: str = Form(...),
+    marketplace: str = Form(""),
+    template_id: Optional[str] = Form(default=None),
+    source_rows: Optional[int] = Form(default=None),
+    version_note: Optional[str] = Form(default=""),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    data = await file.read()
+    summary = {"version_note": version_note or "", "source_rows": source_rows or 0}
+    try:
+        ver = db.create_catalog_version(
+            user=user,
+            run_id=run_id,
+            file_name=file.filename or "catalog.xlsx",
+            file_data=data,
+            marketplace=marketplace,
+            template_id=template_id,
+            summary=summary,
+            workspace_id=workspace_id,
+        )
+        return {"version": ver}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/products", summary="List workspace products and SKU variants")
+def list_ws_products(
+    run_id: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {
+            "products": db.list_workspace_products(
+                user=user,
+                run_id=run_id,
+                status_filter=status_filter,
+                search=q,
+                workspace_id=workspace_id,
+            )
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.post("/api/products/import", summary="Import/upsert normalized product rows into workspace")
+def import_ws_products(
+    payload: Dict[str, Any] = Body(...),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return db.import_workspace_products(
+            user=user,
+            rows=list(payload.get("rows") or []),
+            run_id=payload.get("run_id"),
+            template_ids=list(payload.get("template_ids") or []),
+            workspace_id=workspace_id,
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/reports", summary="List archived workspace report packages")
+def list_ws_reports(
+    limit: int = Query(50, ge=1, le=200),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return {
+            "reports": db.list_report_exports(
+                user=user, limit=limit, workspace_id=workspace_id
+            )
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.post(
+    "/api/reports",
+    status_code=status.HTTP_201_CREATED,
+    summary="Archive a generated export ZIP or report file in the workspace",
+)
+async def create_ws_report(
+    file: UploadFile = File(...),
+    catalog_run_id: Optional[str] = Form(default=None),
+    run_id: Optional[str] = Form(default=None),
+    kind: str = Form("export_zip"),
+    marketplace: str = Form(""),
+    title: str = Form(""),
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    data = await file.read()
+    try:
+        report = db.create_report_export(
+            user=user,
+            file_name=file.filename or "Catazo_Catalog.zip",
+            file_data=data,
+            mime_type=file.content_type or "application/zip",
+            kind=kind,
+            marketplace=marketplace,
+            title=title or (file.filename or "Catalog Export"),
+            run_id=catalog_run_id or run_id,
+            workspace_id=workspace_id,
+        )
+        return {"report": report}
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/reports/{report_id}", summary="Get archived report metadata and download URL")
+def get_ws_report(
+    report_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        rep = db.get_report_export(user=user, report_id=report_id, workspace_id=workspace_id)
+        meta = {k: v for k, v in rep.items() if k != "file_data"}
+        return {
+            "report": meta,
+            "url": f"/api/reports/{report_id}/download",
+            "file_name": meta["file_name"],
+            "expires_in_seconds": 120,
+        }
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.get("/api/reports/{report_id}/download", summary="Download archived report bytes")
+def download_ws_report(
+    report_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        rep = db.get_report_export(user=user, report_id=report_id, workspace_id=workspace_id)
+        return Response(
+            content=rep["file_data"],
+            media_type=rep.get("mime_type") or "application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{rep["file_name"]}"',
+            },
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+
+@router.delete("/api/reports/{report_id}", summary="Delete an archived report export")
+def delete_ws_report(
+    report_id: str,
+    user: UserRecord = Depends(get_current_user),
+    workspace_id: Optional[str] = Depends(get_optional_workspace_id),
+    db: DatabaseInterface = Depends(get_db_service),
+):
+    try:
+        return db.delete_report_export(
+            user=user, report_id=report_id, workspace_id=workspace_id
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)

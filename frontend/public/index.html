@@ -6,55 +6,39 @@
   <meta name="theme-color" content="#F4F4F1">
   <title>Catazo · Marketplace Catalog Studio</title>
   <meta name="description" content="Manage marketplace catalogs, validate templates and prepare product listings from one workspace.">
-  <link rel="stylesheet" href="/theme.css?v=18">
+  <link rel="stylesheet" href="/theme.css?v=23">
   <link rel="stylesheet" href="/product-workspace.css?v=1">
   <link rel="stylesheet" href="/catalog-workspace-v7.css?v=4">
   <link rel="stylesheet" href="/catalog-workspace-v8.css?v=8">
+  <link rel="stylesheet" href="/billing.css?v=1">
   <script src="/vendor/xlsx.full.min.js?v=14"></script>
   <script src="/vendor/jszip.min.js?v=14"></script>
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar">
-      <a class="brand" href="/" aria-label="Catazo home">
-        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M31 9.5A16.5 16.5 0 1 0 31 30.5L24.8 25a8.3 8.3 0 1 1 0-10z" fill="currentColor"/><path d="M25.5 7.5 35 7v9.5l-9.5-9z" fill="#8B9276"/><path d="M8 31.5 17.5 32v-9.5l-9.5 9z" fill="#8B9276"/></svg></span>
-        <span class="brand-copy"><strong>Catazo</strong></span>
-      </a>
-
-      <div class="nav-label">WORKSPACE</div>
-      <nav class="side-nav" aria-label="Workspace navigation">
-        <button class="nav-item active" data-view="overview"><span class="nav-icon">▦</span>Overview</button>
-        <button class="nav-item" data-view="history"><span class="nav-icon">▧</span>Manage Catalogs</button>
-        <button class="nav-item" data-view="validation"><span class="nav-icon">✓</span>Template Validation</button>
-        <div class="nav-label nav-label-spaced">CATALOG OPERATIONS</div>
-        <button class="nav-item" data-view="media-studio"><span class="nav-icon">✧</span>Media Studio</button>
-        <button class="nav-item" data-view="templates"><span class="nav-icon">▤</span>Marketplaces</button>
-        <div class="nav-label nav-label-spaced">WORKSPACE ADMIN</div>
-        <button class="nav-item" data-view="billing"><span class="nav-icon">◈</span>Billing &amp; Usage</button>
-        <div class="nav-label nav-label-spaced" id="team-label">TEAM</div>
-        <button class="nav-item" data-view="team" id="team-nav"><span class="nav-icon">♧</span>Team &amp; Access</button>
-        <button class="nav-item" data-view="activity" id="activity-nav"><span class="nav-icon">☷</span>Activity log</button>
-      </nav>
-
-      <div class="sidebar-bottom">
-        <div class="phase-card">
-          <div class="phase-head"><span>PRODUCT ROADMAP</span><span>01 / 02</span></div>
-          <b>Product &amp; image operations</b>
-          <div class="phase-track"><i></i></div>
-          <small>Phase 1 · Product workflow active</small>
-          <div class="phase-next"><span>↗</span> Seller account sync <em>PHASE 2</em></div>
-        </div>
-        <div class="version-line"><span class="status-dot"></span> Email Fashion workspace <span>v2.0</span></div>
-      </div>
-    </aside>
+    <aside id="app-sidebar" class="sidebar" aria-label="Catazo primary navigation"></aside>
 
     <main class="main-area">
       <header class="topbar">
         <div class="breadcrumbs"><span>Workspace</span><b>/</b><strong id="crumb-current">Overview</strong></div>
         <div class="topbar-right">
           <span class="topbar-tag"><span class="status-dot"></span> Workspace active</span>
-          <div class="header-workspace-label"><span class="workspace-icon">M</span><span><b>Email Fashion</b><small>Company workspace</small></span></div>
-          <button class="btn btn-secondary" id="sign-out-btn" type="button" style="height:34px;padding:0 12px;font-size:12px">Sign out</button>
+          <div class="header-workspace-label"><span class="workspace-icon" id="workspace-icon">W</span><span><b id="workspace-name">Workspace</b><small>Company workspace</small></span><select id="workspace-switcher" class="workspace-switcher" aria-label="Switch workspace" hidden></select></div>
+          <div class="account-menu" id="account-menu">
+            <button class="account-trigger" id="account-menu-trigger" type="button" aria-label="Open account menu" aria-expanded="false" aria-controls="account-menu-panel">
+              <span class="account-avatar" id="account-avatar" aria-hidden="true">A</span>
+              <span class="account-trigger-name" id="account-trigger-name">Account</span>
+              <svg class="account-chevron" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="account-menu-panel" id="account-menu-panel" aria-label="Account options" hidden>
+              <div class="account-menu-identity">
+                <span class="account-avatar account-avatar-large" id="account-menu-avatar" aria-hidden="true">A</span>
+                <span class="account-menu-person"><b id="account-menu-name">Account</b><small id="account-menu-email"></small></span>
+              </div>
+              <div class="account-menu-divider"></div>
+              <button class="account-menu-signout" id="sign-out-button" type="button"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l5-5-5-5"/><path d="M15 12H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/></svg><span data-sign-out-label>Sign out</span></button>
+            </div>
+          </div>
         </div>
       </header>
       <div id="view" class="page-wrap">
@@ -64,11 +48,13 @@
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="modal-root"></div>
-  <script src="/app.js?v=24"></script>
+  <script src="/sidebar.js?v=1"></script>
+  <script src="/app.js?v=30"></script>
+  <script src="/billing.js?v=1"></script>
   <script src="/dashboard.js?v=17"></script>
   <script src="/catalog-workflow.js?v=2"></script>
   <script src="/product-workspace.js?v=2"></script>
   <script src="/catalog-workspace-v7.js?v=5"></script>
-  <script src="/catalog-workspace-v8.js?v=7"></script>
+  <script src="/catalog-workspace-v8.js?v=10"></script>
 </body>
 </html>

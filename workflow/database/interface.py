@@ -335,3 +335,364 @@ class DatabaseInterface(ABC):
         sku_id: Optional[str] = None,
     ) -> List[GeneratedSKUImageRecord]:
         """List hosted AI SKU image records filtered by processed file or SKU."""
+
+    # --- Catazo Multi-Workspace, Team & Activity ---
+    @abstractmethod
+    def list_user_workspaces(self, user: UserRecord) -> List[Dict[str, Any]]:
+        """Auto-activate pending invites for user and list all active workspaces."""
+
+    @abstractmethod
+    def create_workspace(
+        self, user: UserRecord, full_name: str, workspace_name: str
+    ) -> Dict[str, Any]:
+        """Create a new workspace owned by user."""
+
+    @abstractmethod
+    def get_workspace_context(
+        self, user: UserRecord, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Resolve active workspace and membership for user."""
+
+    @abstractmethod
+    def list_workspace_team(
+        self, user: UserRecord, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """List all members and pending invites for a workspace."""
+
+    @abstractmethod
+    def invite_workspace_member(
+        self,
+        user: UserRecord,
+        email: str,
+        full_name: str = "",
+        role: str = "editor",
+        marketplace_keys: Optional[List[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Invite or add a teammate to the workspace."""
+
+    @abstractmethod
+    def update_workspace_member(
+        self,
+        user: UserRecord,
+        member_id: str,
+        role: Optional[str] = None,
+        marketplace_keys: Optional[List[str]] = None,
+        status: Optional[str] = None,
+        full_name: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update role, status, or marketplace permissions for a workspace member."""
+
+    @abstractmethod
+    def remove_workspace_member(
+        self, user: UserRecord, member_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Remove a teammate from the workspace."""
+
+    @abstractmethod
+    def list_workspace_activity(
+        self,
+        user: UserRecord,
+        limit: int = 80,
+        action_filter: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return workspace audit activity entries."""
+
+    @abstractmethod
+    def record_workspace_activity(
+        self,
+        user: UserRecord,
+        action: str,
+        target_type: Optional[str] = None,
+        target_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Append an activity event to the workspace audit log."""
+
+    # --- Catazo Workspace Templates, Runs, Versions, Products & Reports ---
+    @abstractmethod
+    def list_workspace_templates(
+        self, user: UserRecord, workspace_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """List workspace marketplace templates."""
+
+    @abstractmethod
+    def save_workspace_template(
+        self,
+        user: UserRecord,
+        name: str,
+        marketplace: str,
+        category: str,
+        sheet_name: str,
+        header_row: int,
+        file_name: str,
+        file_data: bytes,
+        config_dict: Optional[Dict[str, Any]] = None,
+        template_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Upload or update a marketplace template in workspace storage."""
+
+    @abstractmethod
+    def get_workspace_template_file(
+        self, user: UserRecord, template_id: str, workspace_id: Optional[str] = None
+    ) -> Tuple[str, bytes]:
+        """Download binary bytes for a workspace template."""
+
+    @abstractmethod
+    def update_workspace_template(
+        self,
+        user: UserRecord,
+        template_id: str,
+        config_dict: Optional[Dict[str, Any]] = None,
+        name: Optional[str] = None,
+        category: Optional[str] = None,
+        sheet_name: Optional[str] = None,
+        header_row: Optional[int] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update template metadata or saved column mapping config."""
+
+    @abstractmethod
+    def delete_workspace_template(
+        self, user: UserRecord, template_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Delete a workspace template."""
+
+    @abstractmethod
+    def list_catalog_runs(
+        self,
+        user: UserRecord,
+        summary_only: bool = False,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        limit: int = 50,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """List catalog runs or aggregated reporting summary for the workspace."""
+
+    @abstractmethod
+    def create_catalog_run(
+        self,
+        user: UserRecord,
+        title: str,
+        marketplace: str,
+        template_id: Optional[str] = None,
+        source_file_name: str = "",
+        source_row_count: int = 0,
+        summary: Optional[Dict[str, Any]] = None,
+        state: Optional[Dict[str, Any]] = None,
+        source_file_bytes: Optional[bytes] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a catalog run (and initial version v1 if source_file_bytes is provided)."""
+
+    @abstractmethod
+    def get_catalog_run(
+        self, user: UserRecord, run_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetch a single catalog run owned by the workspace."""
+
+    @abstractmethod
+    def update_catalog_run(
+        self,
+        user: UserRecord,
+        run_id: str,
+        payload: Dict[str, Any],
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Update status, counts, destination_status, or output manifest on a catalog run."""
+
+    @abstractmethod
+    def list_catalog_versions(
+        self,
+        user: UserRecord,
+        run_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List saved workbook versions for a catalog run or workspace."""
+
+    @abstractmethod
+    def create_catalog_version(
+        self,
+        user: UserRecord,
+        run_id: str,
+        file_name: str,
+        file_data: bytes,
+        marketplace: str = "",
+        template_id: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a numbered workbook version for a catalog run."""
+
+    @abstractmethod
+    def get_latest_catalog_version_file(
+        self, user: UserRecord, run_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetch latest workbook version bytes (or fallback to archived report/source) for a run."""
+
+    @abstractmethod
+    def list_workspace_products(
+        self,
+        user: UserRecord,
+        run_id: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        search: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List workspace products with variants and marketplace listings."""
+
+    @abstractmethod
+    def import_workspace_products(
+        self,
+        user: UserRecord,
+        rows: List[Dict[str, Any]],
+        run_id: Optional[str] = None,
+        template_ids: Optional[List[str]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Upsert products, variants, and marketplace listings from catalog rows."""
+
+    @abstractmethod
+    def list_report_exports(
+        self, user: UserRecord, limit: int = 50, workspace_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """List archived report ZIP/workbook exports in the workspace."""
+
+    @abstractmethod
+    def create_report_export(
+        self,
+        user: UserRecord,
+        file_name: str,
+        file_data: bytes,
+        mime_type: str = "application/zip",
+        kind: str = "export_zip",
+        marketplace: str = "",
+        title: str = "",
+        run_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Save an exported ZIP or report file in the workspace archive."""
+
+    @abstractmethod
+    def get_report_export(
+        self, user: UserRecord, report_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Fetch report archive metadata and binary payload."""
+
+    @abstractmethod
+    def delete_report_export(
+        self, user: UserRecord, report_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Delete an archived report export from the workspace."""
+
+    # --- Catazo Workspace Media Studio ---
+    @abstractmethod
+    def get_media_summary(
+        self,
+        user: UserRecord,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate Media Studio counts, per-marketplace stats, and timeline."""
+
+    @abstractmethod
+    def list_media_assets(
+        self,
+        user: UserRecord,
+        product_id: Optional[str] = None,
+        unassigned: bool = False,
+        status_filter: Optional[str] = None,
+        limit: int = 120,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """List workspace Media Studio assets."""
+
+    @abstractmethod
+    def lookup_media_targets(
+        self,
+        user: UserRecord,
+        query: str,
+        marketplace_key: Optional[str] = None,
+        run_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Search workspace SKUs/variants for Media Studio."""
+
+    @abstractmethod
+    def create_media_asset(
+        self,
+        user: UserRecord,
+        file_name: str,
+        mime_type: str,
+        image_data: bytes,
+        sku: str = "",
+        product_id: Optional[str] = None,
+        variant_id: Optional[str] = None,
+        role: str = "main",
+        source: str = "upload",
+        source_url: str = "",
+        status: str = "pending_review",
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist a Media Studio image asset and return serialized metadata."""
+
+    @abstractmethod
+    def get_media_asset(
+        self, user: UserRecord, asset_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Return Media Studio asset metadata and binary image bytes."""
+
+    @abstractmethod
+    def review_media_assets(
+        self,
+        user: UserRecord,
+        asset_ids: List[str],
+        review_status: str,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Approve or reject Media Studio assets."""
+
+    @abstractmethod
+    def assign_media_assets(
+        self,
+        user: UserRecord,
+        asset_ids: List[str],
+        product_id: str,
+        variant_id: Optional[str] = None,
+        marketplace_key: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Assign approved Media Studio assets to a SKU/product."""
+
+    # --- Catazo Workspace Seller Accounts ---
+    @abstractmethod
+    def list_workspace_marketplace_accounts(
+        self, user: UserRecord, workspace_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """List saved marketplace seller accounts for the workspace."""
+
+    @abstractmethod
+    def save_workspace_marketplace_account(
+        self,
+        user: UserRecord,
+        marketplace: str,
+        account_name: str,
+        seller_id: str = "",
+        credentials: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Save or update a workspace marketplace seller account."""
+
+    @abstractmethod
+    def delete_workspace_marketplace_account(
+        self, user: UserRecord, account_id: str, workspace_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Remove a workspace marketplace seller account."""

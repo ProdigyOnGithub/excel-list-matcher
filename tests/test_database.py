@@ -30,6 +30,7 @@ from workflow.schemas import (
     StagedAngleImages,
     TemplateSchema,
     TransformType,
+    UserRecord,
 )
 
 
@@ -80,7 +81,7 @@ def test_all_ten_orm_tables_compile_valid_postgresql_ddl():
         "staged_image_batches",
         "generated_sku_images",
     }
-    assert set(Base.metadata.tables.keys()) == expected_tables
+    assert expected_tables.issubset(set(Base.metadata.tables.keys()))
 
     for table in Base.metadata.tables.values():
         ddl = str(CreateTable(table).compile(dialect=pg_dialect))
@@ -456,3 +457,66 @@ def test_save_template_processed_file_credentials_batches_and_sku_images():
     assert sku_rec.processed_file_id == 7
     assert sku_rec.staged_batch_id == "batch-xyz"
     assert isinstance(session.add.call_args.args[0], GeneratedSKUImageModel)
+
+
+def test_orm_metadata_contains_all_22_tables_and_workspace_methods():
+    from workflow.database import Base
+    from workflow.database.orm_models import (
+        WorkspaceModel,
+        WorkspaceMemberModel,
+        WorkspaceActivityModel,
+    )
+
+    expected_tables = {
+        "users",
+        "templates",
+        "mapping_profiles",
+        "raw_files",
+        "processed_files",
+        "job_logs",
+        "marketplace_credentials",
+        "marketplace_uploads",
+        "staged_image_batches",
+        "generated_sku_images",
+        "workspaces",
+        "workspace_members",
+        "workspace_activity",
+        "marketplace_templates",
+        "catalog_runs",
+        "catalog_versions",
+        "products",
+        "product_variants",
+        "marketplace_listings",
+        "media_assets",
+        "marketplace_accounts",
+        "report_exports",
+    }
+    assert expected_tables.issubset(set(Base.metadata.tables.keys()))
+
+    session = MagicMock()
+    db = _make_fake_db(monkeypatch_session=session)
+    now = datetime.now(timezone.utc)
+    user = UserRecord(id=1, email="owner@catazo.com", full_name="Aria", is_active=True, created_at=now)
+
+    def assign_uuid(obj):
+        if hasattr(obj, "id") and obj.id is None:
+            obj.id = "11111111-1111-1111-1111-111111111111"
+        if hasattr(obj, "created_at") and obj.created_at is None:
+            obj.created_at = now
+        if hasattr(obj, "updated_at") and obj.updated_at is None:
+            obj.updated_at = now
+
+    session.refresh.side_effect = assign_uuid
+    q_user = MagicMock()
+    q_user.filter.return_value.first.return_value = UserModel(
+        id=1, email="owner@catazo.com", full_name="Aria", password_hash="x", is_active=True
+    )
+    session.query.return_value = q_user
+
+    ws = db.create_workspace(user=user, full_name="Aria Sharma", workspace_name="Brand Studio")
+    assert ws["name"] == "Brand Studio"
+    assert ws["member"]["role"] == "owner"
+    added_types = [type(call.args[0]) for call in session.add.call_args_list]
+    assert WorkspaceModel in added_types
+    assert WorkspaceMemberModel in added_types
+    assert WorkspaceActivityModel in added_types

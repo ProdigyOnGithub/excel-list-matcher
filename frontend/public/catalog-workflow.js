@@ -133,6 +133,10 @@
   }
 
   function renderReservedModule(view) {
+    if (view === "billing" && typeof window.renderBillingWorkspace === "function") {
+      window.renderBillingWorkspace();
+      return;
+    }
     const modules = {
       "product-master": ["PRODUCT DATA", "Product Master", "A central product and variant record will become the source of truth for marketplace-specific listing data.", "Next phase · Product and variant management"],
       "media-studio": ["PRODUCT CONTENT", "Media Studio", "Manage original product images and approved, channel-ready image variants from one place.", "Next phase · Image preparation and media workflows"],

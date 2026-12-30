@@ -433,3 +433,26 @@ class ProcessedFileLineageRecord:
     job_logs: List[JobLogRecord] = field(default_factory=list)
     generated_sku_images: List[GeneratedSKUImageRecord] = field(default_factory=list)
     marketplace_uploads: List[MarketplaceUploadRecord] = field(default_factory=list)
+
+
+WORKSPACE_MARKETPLACE_KEYS = ("myntra", "amazon", "flipkart", "ajio", "nykaa", "custom")
+WORKSPACE_TEAM_ROLES = ("owner", "admin", "editor", "viewer")
+ALLOWED_CATALOG_STATUSES = (
+    "queued",
+    "validating",
+    "media_pending",
+    "ready",
+    "published",
+    "blocked",
+    "archived",
+)
+
+
+class WorkspaceError(Exception):
+    """Domain error carrying an HTTP status code for workspace and catalog operations."""
+
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.message = str(message)
+

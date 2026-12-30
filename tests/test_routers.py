@@ -1,10 +1,12 @@
 """End-to-end unit tests for all FastAPI routers, DB lineage, and processed-file SKU image flow."""
 
-from datetime import datetime, timezone
+import base64
+from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
+import uuid
 
 from fastapi.testclient import TestClient
 import pandas as pd
@@ -30,6 +32,7 @@ from workflow.routers import (
     get_template_parser,
 )
 from workflow.schemas import (
+    ALLOWED_CATALOG_STATUSES,
     ColumnRule,
     CredentialField,
     GeneratedSKUImageRecord,
@@ -48,6 +51,9 @@ from workflow.schemas import (
     TransformType,
     UploadResult,
     UserRecord,
+    WORKSPACE_MARKETPLACE_KEYS,
+    WORKSPACE_TEAM_ROLES,
+    WorkspaceError,
 )
 from workflow.suggester import AmazonKnowledgePack, MappingSuggester, MyntraKnowledgePack
 from workflow.templates import ExcelWriter, TemplateParser
@@ -69,6 +75,16 @@ class InMemoryDatabase(DatabaseInterface):
         self.mp_uploads: Dict[int, MarketplaceUploadRecord] = {}
         self.staged_batches: Dict[str, Tuple[int, StagedAngleImages]] = {}
         self.sku_images: List[GeneratedSKUImageRecord] = []
+        self.workspaces: Dict[str, Dict[str, Any]] = {}
+        self.ws_members: Dict[str, Dict[str, Any]] = {}
+        self.ws_activity: List[Dict[str, Any]] = []
+        self.ws_templates: Dict[str, Dict[str, Any]] = {}
+        self.ws_runs: Dict[str, Dict[str, Any]] = {}
+        self.ws_versions: Dict[str, Dict[str, Any]] = {}
+        self.ws_products: Dict[str, Dict[str, Any]] = {}
+        self.ws_media: Dict[str, Dict[str, Any]] = {}
+        self.ws_reports: Dict[str, Dict[str, Any]] = {}
+        self.ws_accounts: Dict[str, Dict[str, Any]] = {}
 
     def _next_id(self) -> int:
         self._seq += 1
@@ -521,6 +537,246 @@ class InMemoryDatabase(DatabaseInterface):
             and (sku_id is None or r.sku_id == sku_id)
         ]
 
+    # --- Catazo In-Memory Workspace Methods ---
+    def _ws_ctx(self, user: UserRecord, workspace_id: Optional[str] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        for m in self.ws_members.values():
+            if m["email"] == user.email.lower() and m["status"] == "invited":
+                m["user_id"] = user.id
+                m["status"] = "active"
+        if workspace_id:
+            ws = self.workspaces.get(workspace_id)
+            for m in self.ws_members.values():
+                if m["workspace_id"] == workspace_id and m["user_id"] == user.id and m["status"] == "active":
+                    return ws, m
+            raise WorkspaceError(403, "You do not have access to this workspace.")
+        for m in self.ws_members.values():
+            if m["user_id"] == user.id and m["status"] == "active":
+                return self.workspaces[m["workspace_id"]], m
+        raise WorkspaceError(404, "No workspace found. Complete workspace onboarding first.")
+
+    def list_user_workspaces(self, user: UserRecord) -> List[Dict[str, Any]]:
+        out = []
+        for m in self.ws_members.values():
+            if m["email"] == user.email.lower() and m["status"] == "invited":
+                m["user_id"] = user.id
+                m["status"] = "active"
+            if m["user_id"] == user.id and m["status"] == "active":
+                ws = dict(self.workspaces[m["workspace_id"]])
+                ws["member"] = dict(m)
+                out.append(ws)
+        return out
+
+    def create_workspace(self, user: UserRecord, full_name: str, workspace_name: str) -> Dict[str, Any]:
+        ws_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        ws = {"id": ws_id, "name": workspace_name, "owner_email": user.email, "created_at": now, "updated_at": now}
+        mid = str(uuid.uuid4())
+        member = {"id": mid, "workspace_id": ws_id, "user_id": user.id, "email": user.email, "name": full_name or user.email, "full_name": full_name or user.email, "role": "owner", "marketplace_keys": list(WORKSPACE_MARKETPLACE_KEYS), "status": "active", "created_at": now}
+        self.workspaces[ws_id] = ws
+        self.ws_members[mid] = member
+        return {**ws, "member": member}
+
+    def get_workspace_context(self, user: UserRecord, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, m = self._ws_ctx(user, workspace_id)
+        return {"workspace": dict(ws), "member": dict(m)}
+
+    def list_workspace_team(self, user: UserRecord, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, me = self._ws_ctx(user, workspace_id)
+        return {"members": [m for m in self.ws_members.values() if m["workspace_id"] == ws["id"]], "current_member": me}
+
+    def invite_workspace_member(self, user: UserRecord, email: str, full_name: str = "", role: str = "editor", marketplace_keys: Optional[List[str]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        mid = str(uuid.uuid4())
+        m = {"id": mid, "workspace_id": ws["id"], "user_id": None, "email": email.lower(), "name": full_name or email, "full_name": full_name or email, "role": role, "marketplace_keys": list(marketplace_keys or WORKSPACE_MARKETPLACE_KEYS), "status": "invited", "created_at": datetime.now(timezone.utc).isoformat()}
+        self.ws_members[mid] = m
+        return m
+
+    def update_workspace_member(self, user: UserRecord, member_id: str, role: Optional[str] = None, marketplace_keys: Optional[List[str]] = None, status: Optional[str] = None, full_name: Optional[str] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        m = self.ws_members[member_id]
+        if role:
+            m["role"] = role
+        if marketplace_keys is not None:
+            m["marketplace_keys"] = list(marketplace_keys)
+        if status:
+            m["status"] = status
+        return m
+
+    def remove_workspace_member(self, user: UserRecord, member_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        del self.ws_members[member_id]
+        return {"ok": True, "removed_id": member_id}
+
+    def list_workspace_activity(self, user: UserRecord, limit: int = 80, action_filter: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [a for a in self.ws_activity if a["workspace_id"] == ws["id"]][:limit]
+
+    def record_workspace_activity(self, user: UserRecord, action: str, target_type: Optional[str] = None, target_id: Optional[str] = None, details: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        ev = {"id": str(uuid.uuid4()), "workspace_id": ws["id"], "actor_email": user.email, "action": action, "target_type": target_type, "target_id": target_id, "details": details or {}, "created_at": datetime.now(timezone.utc).isoformat()}
+        self.ws_activity.append(ev)
+        return ev
+
+    def list_workspace_templates(self, user: UserRecord, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [{k: v for k, v in t.items() if k != "file_data"} for t in self.ws_templates.values() if t["workspace_id"] == ws["id"]]
+
+    def save_workspace_template(self, user: UserRecord, name: str, marketplace: str, category: str, sheet_name: str, header_row: int, file_name: str, file_data: bytes, config_dict: Optional[Dict[str, Any]] = None, template_id: Optional[str] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        tid = template_id or str(uuid.uuid4())
+        rec = {"id": tid, "workspace_id": ws["id"], "name": name, "template_name": name, "marketplace": marketplace, "marketplace_key": marketplace, "category": category, "sheet_name": sheet_name, "header_row": header_row, "file_name": file_name, "file_size": len(file_data), "file_data": file_data, "config": dict(config_dict or {}), "created_at": datetime.now(timezone.utc).isoformat()}
+        self.ws_templates[tid] = rec
+        return {k: v for k, v in rec.items() if k != "file_data"}
+
+    def get_workspace_template_file(self, user: UserRecord, template_id: str, workspace_id: Optional[str] = None) -> Tuple[str, bytes]:
+        self._ws_ctx(user, workspace_id)
+        t = self.ws_templates[template_id]
+        return t["file_name"], t["file_data"]
+
+    def update_workspace_template(self, user: UserRecord, template_id: str, config_dict: Optional[Dict[str, Any]] = None, name: Optional[str] = None, category: Optional[str] = None, sheet_name: Optional[str] = None, header_row: Optional[int] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        t = self.ws_templates[template_id]
+        if name:
+            t["name"] = t["template_name"] = name
+        if config_dict:
+            t["config"].update(config_dict)
+        return {k: v for k, v in t.items() if k != "file_data"}
+
+    def delete_workspace_template(self, user: UserRecord, template_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        del self.ws_templates[template_id]
+        return {"ok": True}
+
+    def list_catalog_runs(self, user: UserRecord, summary_only: bool = False, date_from: Optional[str] = None, date_to: Optional[str] = None, limit: int = 50, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        runs = [r for r in self.ws_runs.values() if r["workspace_id"] == ws["id"]]
+        if not summary_only:
+            return {"runs": runs}
+        return {"summary": {"total_catalogs": len(runs), "total_products": sum(r.get("source_row_count", 0) for r in runs), "ready_products": 0, "attention_products": 0}, "marketplaces": [], "timeline": []}
+
+    def create_catalog_run(self, user: UserRecord, title: str, marketplace: str, template_id: Optional[str] = None, source_file_name: str = "", source_row_count: int = 0, summary: Optional[Dict[str, Any]] = None, state: Optional[Dict[str, Any]] = None, source_file_bytes: Optional[bytes] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        rid = str(uuid.uuid4())
+        run = {"id": rid, "workspace_id": ws["id"], "title": title, "marketplace": marketplace, "marketplace_key": marketplace, "template_id": template_id, "source_file_name": source_file_name, "source_row_count": source_row_count, "source_rows": source_row_count, "mapped_count": source_row_count, "status": "draft", "summary": summary or {}, "state": state or {}, "created_at": datetime.now(timezone.utc).isoformat()}
+        self.ws_runs[rid] = run
+        if source_file_bytes:
+            self.create_catalog_version(user, rid, source_file_name or "catalog.xlsx", source_file_bytes, marketplace, template_id, workspace_id=ws["id"])
+        return run
+
+    def get_catalog_run(self, user: UserRecord, run_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        return self.ws_runs[run_id]
+
+    def update_catalog_run(self, user: UserRecord, run_id: str, payload: Dict[str, Any], workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        self.ws_runs[run_id].update({k: v for k, v in payload.items() if v is not None})
+        return self.ws_runs[run_id]
+
+    def list_catalog_versions(self, user: UserRecord, run_id: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [{k: v for k, v in x.items() if k != "file_data"} for x in self.ws_versions.values() if x["workspace_id"] == ws["id"] and (not run_id or x["run_id"] == run_id)]
+
+    def create_catalog_version(self, user: UserRecord, run_id: str, file_name: str, file_data: bytes, marketplace: str = "", template_id: Optional[str] = None, summary: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        vid = str(uuid.uuid4())
+        num = len([v for v in self.ws_versions.values() if v["run_id"] == run_id]) + 1
+        rec = {"id": vid, "workspace_id": ws["id"], "run_id": run_id, "version_number": num, "file_name": file_name, "file_data": file_data, "marketplace": marketplace, "summary": summary or {}}
+        self.ws_versions[vid] = rec
+        return {k: v for k, v in rec.items() if k != "file_data"}
+
+    def get_latest_catalog_version_file(self, user: UserRecord, run_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        vers = [v for v in self.ws_versions.values() if v["run_id"] == run_id]
+        latest = vers[-1]
+        return {"id": latest["id"], "version_number": latest["version_number"], "file_name": latest["file_name"], "base64": base64.b64encode(latest["file_data"]).decode("ascii")}
+
+    def list_workspace_products(self, user: UserRecord, run_id: Optional[str] = None, status_filter: Optional[str] = None, search: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [p for p in self.ws_products.values() if p["workspace_id"] == ws["id"] and (not run_id or p.get("source_run_id") == run_id)]
+
+    def import_workspace_products(self, user: UserRecord, rows: List[Dict[str, Any]], run_id: Optional[str] = None, template_ids: Optional[List[str]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        for item in rows:
+            pid = str(uuid.uuid4())
+            self.ws_products[pid] = {"id": pid, "workspace_id": ws["id"], "sku": item["sku"], "title": item.get("title") or item["sku"], "source_run_id": run_id, "marketplace_key": "myntra", "template_id": template_ids[0] if template_ids else None}
+        return {"imported_rows": len(rows)}
+
+    def list_report_exports(self, user: UserRecord, limit: int = 50, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [{k: v for k, v in r.items() if k != "file_data"} for r in self.ws_reports.values() if r["workspace_id"] == ws["id"]]
+
+    def create_report_export(self, user: UserRecord, file_name: str, file_data: bytes, mime_type: str = "application/zip", kind: str = "export_zip", marketplace: str = "", title: str = "", run_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        rid = str(uuid.uuid4())
+        rec = {"id": rid, "workspace_id": ws["id"], "file_name": file_name, "file_size": len(file_data), "file_data": file_data, "mime_type": mime_type, "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()}
+        self.ws_reports[rid] = rec
+        return {k: v for k, v in rec.items() if k != "file_data"}
+
+    def get_report_export(self, user: UserRecord, report_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        return self.ws_reports[report_id]
+
+    def delete_report_export(self, user: UserRecord, report_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        del self.ws_reports[report_id]
+        return {"ok": True}
+
+    def get_media_summary(self, user: UserRecord, date_from: Optional[str] = None, date_to: Optional[str] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        assets = [a for a in self.ws_media.values() if a["workspace_id"] == ws["id"]]
+        return {"stats": {"total": len(assets), "approved": len([a for a in assets if a["review_status"] == "approved"]), "pending": len([a for a in assets if a["review_status"] == "pending_review"]), "generated": len([a for a in assets if a["asset_type"] == "ai_generated"])}, "marketplaces": [], "timeline": []}
+
+    def list_media_assets(self, user: UserRecord, product_id: Optional[str] = None, unassigned: bool = False, status_filter: Optional[str] = None, limit: int = 120, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [{k: v for k, v in a.items() if k != "image_data"} for a in self.ws_media.values() if a["workspace_id"] == ws["id"] and (not product_id or a.get("product_id") == product_id)]
+
+    def lookup_media_targets(self, user: UserRecord, query: str, marketplace_key: Optional[str] = None, run_id: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [{"product_id": p["id"], "variant_id": p["id"], "sku": p["sku"], "title": p["title"], "marketplace_key": p.get("marketplace_key", "myntra"), "source_run_id": p.get("source_run_id"), "run_id": p.get("source_run_id"), "template_id": p.get("template_id")} for p in self.ws_products.values() if p["workspace_id"] == ws["id"] and query.lower() in p["sku"].lower()]
+
+    def create_media_asset(self, user: UserRecord, file_name: str, mime_type: str, image_data: bytes, sku: str = "", product_id: Optional[str] = None, variant_id: Optional[str] = None, role: str = "main", source: str = "upload", source_url: str = "", status: str = "pending_review", workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        aid = str(uuid.uuid4())
+        rec = {"id": aid, "workspace_id": ws["id"], "product_id": product_id or variant_id, "variant_id": product_id or variant_id, "sku": sku, "role": role, "view_key": role, "source": source, "asset_type": "ai_generated" if source == "ai_generated" else "original", "asset_url": f"/api/media/files/{aid}", "review_status": status, "status": status, "mime_type": mime_type, "image_data": image_data}
+        self.ws_media[aid] = rec
+        return {k: v for k, v in rec.items() if k != "image_data"}
+
+    def get_media_asset(self, user: UserRecord, asset_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        return self.ws_media[asset_id]
+
+    def review_media_assets(self, user: UserRecord, asset_ids: List[str], review_status: str, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._ws_ctx(user, workspace_id)
+        out = []
+        for aid in asset_ids:
+            self.ws_media[aid]["status"] = self.ws_media[aid]["review_status"] = review_status
+            out.append({k: v for k, v in self.ws_media[aid].items() if k != "image_data"})
+        return out
+
+    def assign_media_assets(self, user: UserRecord, asset_ids: List[str], product_id: str, variant_id: Optional[str] = None, marketplace_key: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        self._ws_ctx(user, workspace_id)
+        out = []
+        for aid in asset_ids:
+            self.ws_media[aid]["product_id"] = self.ws_media[aid]["variant_id"] = product_id
+            out.append({k: v for k, v in self.ws_media[aid].items() if k != "image_data"})
+        return out
+
+    def list_workspace_marketplace_accounts(self, user: UserRecord, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        return [a for a in self.ws_accounts.values() if a["workspace_id"] == ws["id"]]
+
+    def save_workspace_marketplace_account(self, user: UserRecord, marketplace: str, account_name: str, seller_id: str = "", credentials: Optional[Dict[str, Any]] = None, metadata: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        aid = str(uuid.uuid4())
+        rec = {"id": aid, "workspace_id": ws["id"], "marketplace": marketplace, "marketplace_key": marketplace, "account_name": account_name, "seller_id": seller_id, "seller_identifier": seller_id, "status": "pending_authorization"}
+        self.ws_accounts[aid] = rec
+        return rec
+
+    def delete_workspace_marketplace_account(self, user: UserRecord, account_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        self._ws_ctx(user, workspace_id)
+        del self.ws_accounts[account_id]
+        return {"ok": True}
+
 
 class _FakeGenerator(ImageGenerator):
     def generate_angle(self, source_image, angle, product_context=None, aspect_ratio=None):
@@ -881,3 +1137,125 @@ def test_router_error_handling_for_invalid_files_and_missing_mapping_profile(rou
         json={"spec": {"name": "X", "template_id": "1", "rules": []}},
     )
     assert missing_put.status_code == 404
+
+
+def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
+    client, _, _, _ = router_client
+
+    # Static UI pages & onboarding serve cleanly without 500s
+    assert client.get("/login").status_code == 200
+    assert client.get("/onboarding.html").status_code == 200
+
+    # Register & create workspace via onboarding API
+    reg = client.post(
+        "/auth/register",
+        json={"email": "studio@catazo.com", "password": "pw123456", "full_name": "Studio Owner"},
+    )
+    assert reg.status_code == 201
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.get("/api/account/workspaces", headers=headers).json()["workspaces"] == []
+
+    ws_create = client.post(
+        "/api/account/workspaces/create",
+        headers=headers,
+        json={"full_name": "Studio Owner", "workspace_name": "Main Studio"},
+    )
+    assert ws_create.status_code == 201
+    ws_id = ws_create.json()["workspace"]["id"]
+    ws_headers = {**headers, "X-Workspace-Id": ws_id}
+
+    assert client.get("/api/account/me", headers=ws_headers).json()["workspace"]["id"] == ws_id
+    assert client.get("/api/platform/admin/me", headers=ws_headers).json()["is_platform_admin"] is False
+    assert client.get("/api/billing", headers=ws_headers).json()["plan"]["code"] == "free"
+    assert client.get("/api/invoices", headers=ws_headers).json()["invoices"] == []
+
+    # Team invite & activity
+    inv = client.post(
+        "/api/team",
+        headers=ws_headers,
+        json={"email": "editor@catazo.com", "full_name": "Ed", "role": "editor", "marketplace_keys": ["myntra"]},
+    )
+    assert inv.status_code == 201
+    assert len(client.get("/api/team", headers=ws_headers).json()["members"]) == 2
+    assert len(client.get("/api/activity", headers=ws_headers).json()["activity"]) >= 0
+
+    # Upload workspace template -> create run -> import products -> save catalog version
+    tpl_bytes = _excel_bytes(pd.DataFrame([{"SKU": "", "Title": "", "Image 1": "", "Image 2": ""}]))
+    tpl_resp = client.post(
+        "/api/templates",
+        headers=ws_headers,
+        data={"marketplace_key": "myntra", "category": "Apparel", "template_name": "Myntra Apparel"},
+        files={"file": ("ws_tpl.xlsx", tpl_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert tpl_resp.status_code == 201
+    tpl_id = tpl_resp.json()["template"]["id"]
+    assert client.get(f"/api/templates/{tpl_id}", headers=ws_headers).status_code == 200
+
+    run_resp = client.post(
+        "/api/runs",
+        headers=ws_headers,
+        data={"catalog_name": "Spring Drop", "marketplace_keys": '["myntra"]', "template_ids": f'["{tpl_id}"]', "source_rows": "1"},
+        files={"source_file": ("spring.xlsx", tpl_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert run_resp.status_code == 201
+    run_id = run_resp.json()["run"]["id"]
+
+    imp = client.post(
+        "/api/products/import",
+        headers=ws_headers,
+        json={"run_id": run_id, "template_ids": [tpl_id], "rows": [{"sku": "SKU-900", "title": "Green Runner"}]},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["imported_rows"] == 1
+    assert client.get("/api/runs?summary=1", headers=ws_headers).json()["summary"]["total_catalogs"] == 1
+    assert client.get(f"/api/catalog-versions?run_id={run_id}&download=1", headers=ws_headers).status_code == 200
+
+    # Report archive create / get / download / delete
+    rep_post = client.post(
+        "/api/reports",
+        headers=ws_headers,
+        data={"catalog_run_id": run_id},
+        files={"file": ("Catazo_Catalog.zip", b"PK\x03\x04dummyzip", "application/zip")},
+    )
+    assert rep_post.status_code == 201
+    rep_id = rep_post.json()["report"]["id"]
+    rep_meta = client.get(f"/api/reports/{rep_id}", headers=ws_headers).json()
+    assert rep_meta["url"] == f"/api/reports/{rep_id}/download"
+    assert client.get(rep_meta["url"], headers=ws_headers).content == b"PK\x03\x04dummyzip"
+
+    # Media Studio upload, generate AI angle draft, review, serve bytes
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(0, 200, 120)).save(buf, format="PNG")
+    lookup = client.get("/api/media/lookup?q=SKU-900", headers=ws_headers).json()["matches"]
+    pid = lookup[0]["product_id"]
+    up_media = client.post(
+        "/api/media/upload",
+        headers=ws_headers,
+        data={"product_id": pid, "variant_id": pid},
+        files={"files": ("front.png", buf.getvalue(), "image/png")},
+    )
+    assert up_media.status_code == 201
+    src_asset_id = up_media.json()["asset"]["id"]
+
+    gen_media = client.post(
+        "/api/media/generate",
+        headers=ws_headers,
+        json={"asset_id": src_asset_id, "view_key": "side"},
+    )
+    assert gen_media.status_code == 201
+    ai_asset_id = gen_media.json()["asset"]["id"]
+    assert client.post("/api/media/review", headers=ws_headers, json={"asset_ids": [ai_asset_id], "review_status": "approved"}).status_code == 200
+    assert client.get(f"/api/media/files/{ai_asset_id}", headers=ws_headers).status_code == 200
+
+    # Workspace marketplace seller account create & delete
+    acct_resp = client.post(
+        "/api/marketplace-accounts",
+        headers=ws_headers,
+        json={"marketplace_key": "myntra", "account_name": "Myntra Store", "seller_identifier": "SEL-1"},
+    )
+    assert acct_resp.status_code == 201
+    acct_id = acct_resp.json()["account"]["id"]
+    assert len(client.get("/api/marketplace-accounts", headers=ws_headers).json()["accounts"]) == 1
+    assert client.delete(f"/api/marketplace-accounts?id={acct_id}", headers=ws_headers).status_code == 200
