@@ -1,6 +1,5 @@
 """Router for variable templates, raw files, mapping profiles, Excel processing, and audit lineage."""
 
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -16,6 +15,7 @@ from config import config
 from workflow.database import DatabaseInterface
 from workflow.engine import MappingEngine
 from workflow.routers.dependencies import (
+    file_digest_and_size,
     get_current_user,
     get_db_service,
     get_mapping_engine,
@@ -49,14 +49,6 @@ from workflow.suggester import MappingSuggester
 from workflow.templates import TemplateParser
 
 router = APIRouter(tags=["Templates & Matching"])
-
-
-def _file_digest_and_size(path: Path) -> Tuple[str, int]:
-    hasher = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest(), path.stat().st_size
 
 
 def _unique_path(directory: Path, user_id: int, filename: str, prefix: str = "") -> Tuple[str, Path]:
@@ -146,7 +138,7 @@ def upload_template(
     with open(dest_path, "wb") as buffer:
         shutil.copyfileobj(template_file.file, buffer)
 
-    file_hash, file_size = _file_digest_and_size(dest_path)
+    file_hash, file_size = file_digest_and_size(dest_path)
 
     try:
         schema = parser.parse(str(dest_path), header_row=header_row)
@@ -237,7 +229,7 @@ def suggest_mapping(
     with open(upload_path, "wb") as buffer:
         shutil.copyfileobj(raw_file.file, buffer)
 
-    file_hash, file_size = _file_digest_and_size(upload_path)
+    file_hash, file_size = file_digest_and_size(upload_path)
     try:
         raw_df = pd.read_excel(upload_path)
     except Exception as exc:
@@ -401,7 +393,7 @@ def process_excel(
     with open(upload_path, "wb") as buffer:
         shutil.copyfileobj(raw_file.file, buffer)
 
-    raw_hash, raw_size = _file_digest_and_size(upload_path)
+    raw_hash, raw_size = file_digest_and_size(upload_path)
     try:
         raw_df = pd.read_excel(upload_path)
     except Exception as exc:
@@ -453,7 +445,7 @@ def process_excel(
             detail="Internal server error",
         ) from exc
 
-    out_hash, out_size = _file_digest_and_size(output_path)
+    out_hash, out_size = file_digest_and_size(output_path)
     processed_record = db.save_processed_file(
         user_id=user.id,
         raw_file_id=raw_record.id,
@@ -603,8 +595,6 @@ def _inspect_uploaded_template(
             max(1, int(header_row or (parsed.header_row_index + 1))),
             list(parsed.target_columns or []),
         )
-    except (ValueError, KeyError, FileNotFoundError):
-        return (sheet_name or "Sheet1", max(1, int(header_row or 1)), [])
     except Exception:
         return (sheet_name or "Sheet1", max(1, int(header_row or 1)), [])
     finally:

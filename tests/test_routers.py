@@ -34,7 +34,6 @@ from workflow.routers import (
     get_template_parser,
 )
 from workflow.schemas import (
-    ALLOWED_CATALOG_STATUSES,
     ColumnRule,
     CredentialField,
     GeneratedSKUImageRecord,
@@ -54,7 +53,6 @@ from workflow.schemas import (
     UploadResult,
     UserRecord,
     WORKSPACE_MARKETPLACE_KEYS,
-    WORKSPACE_TEAM_ROLES,
     WorkspaceError,
 )
 from workflow.suggester import AmazonKnowledgePack, MappingSuggester, MyntraKnowledgePack

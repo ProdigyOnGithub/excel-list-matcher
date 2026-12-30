@@ -9,7 +9,6 @@ Set your API key before running:
 """
 
 import io
-import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union

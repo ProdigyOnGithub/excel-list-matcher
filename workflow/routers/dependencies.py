@@ -2,7 +2,9 @@
 
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Any, Dict, Optional
+import hashlib
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import Cookie, Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -49,6 +51,15 @@ def get_optional_workspace_id(
 def raise_workspace_http_error(exc: WorkspaceError) -> None:
     """Convert domain WorkspaceError into a FastAPI HTTPException."""
     raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+def file_digest_and_size(path: Path) -> Tuple[str, int]:
+    """Compute SHA-256 hex digest and byte size for a file on disk."""
+    hasher = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest(), path.stat().st_size
 
 
 @lru_cache(maxsize=1)

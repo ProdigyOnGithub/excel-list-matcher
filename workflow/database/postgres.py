@@ -41,6 +41,7 @@ from workflow.database.orm_models import (
     WorkspaceActivityModel,
     WorkspaceMemberModel,
     WorkspaceModel,
+    _utc_now,
 )
 from workflow.schemas import (
     ALLOWED_CATALOG_STATUSES,
@@ -64,10 +65,6 @@ from workflow.schemas import (
     WORKSPACE_TEAM_ROLES,
     WorkspaceError,
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 class PostgresDatabase(DatabaseInterface):

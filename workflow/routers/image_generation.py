@@ -1,6 +1,5 @@
 """Router for two-stage SKU image inspection, AI generation, Workspace Media Studio, and image proxy."""
 
-import hashlib
 import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -14,6 +13,7 @@ from workflow.database import DatabaseInterface
 from workflow.image_pipeline import SKUImageGenerationService
 from workflow.image_pipeline.pipeline import download_public_https_image
 from workflow.routers.dependencies import (
+    file_digest_and_size,
     get_current_user,
     get_db_service,
     get_image_service,
@@ -32,14 +32,6 @@ from workflow.schemas import ProcessedFileRecord, UserRecord, WorkspaceError
 router = APIRouter(tags=["Image Generation & Media Studio"])
 images_router = APIRouter(prefix="/images")
 studio_router = APIRouter(prefix="/api")
-
-
-def _file_digest_and_size(path: Path) -> Tuple[str, int]:
-    hasher = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest(), path.stat().st_size
 
 
 def _resolve_processed_file(
@@ -266,7 +258,7 @@ def approve_and_publish_sku_images(
         if proc_rec is not None and result.updated_template_path:
             out_path = Path(result.updated_template_path)
             if out_path.is_file():
-                new_hash, new_size = _file_digest_and_size(out_path)
+                new_hash, new_size = file_digest_and_size(out_path)
                 db.update_processed_file_metadata(
                     file_id=proc_rec.id,
                     user_id=user.id,
