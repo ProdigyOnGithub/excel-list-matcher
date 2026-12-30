@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from config import get_config
 from workflow.database.interface import DatabaseInterface
 from workflow.database.orm_models import (
+    AuthOtpModel,
     Base,
     CatalogRunModel,
     CatalogVersionModel,
@@ -57,7 +58,9 @@ from workflow.schemas import (
     TemplateRecord,
     TemplateSchema,
     UserRecord,
+    WORKSPACE_MANAGER_ROLES,
     WORKSPACE_MARKETPLACE_KEYS,
+    WORKSPACE_REVIEW_ROLES,
     WORKSPACE_TEAM_ROLES,
     WorkspaceError,
 )
@@ -422,6 +425,9 @@ class PostgresDatabase(DatabaseInterface):
                 db.execute(text(stmt))
             dialect = getattr(getattr(self.engine, "dialect", None), "name", "")
             if dialect == "postgresql":
+                db.execute(
+                    text("ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL")
+                )
                 db.execute(text("DROP INDEX IF EXISTS workspace_members_user_id_uq"))
                 db.execute(
                     text(
@@ -467,7 +473,7 @@ class PostgresDatabase(DatabaseInterface):
         clean_email = str(email).strip().lower()
         with self._session_scope() as db:
             user = db.query(UserModel).filter(UserModel.email == clean_email).first()
-            if user is None or not user.is_active:
+            if user is None or not user.is_active or not user.password_hash:
                 return None
             if not self._verify_password(password, user.password_hash):
                 return None
@@ -1500,8 +1506,23 @@ class PostgresDatabase(DatabaseInterface):
             "created_at": self._iso(row.created_at),
         }
 
+    @staticmethod
+    def _marketplace_label(key: Optional[str]) -> str:
+        labels = {
+            "myntra": "Myntra",
+            "amazon": "Amazon",
+            "flipkart": "Flipkart",
+            "ajio": "AJIO",
+            "nykaa": "Nykaa",
+            "custom": "Custom",
+        }
+        k = str(key or "custom").strip().lower()
+        return labels.get(k, k.title() or "Custom")
+
     def _to_ws_template_dict(self, row: MarketplaceTemplateModel) -> Dict[str, Any]:
         cfg = dict(row.config or {})
+        default_start = max(2, int(row.header_row or 1) + 1)
+        data_start = int(cfg.get("data_start_row") or default_start)
         return {
             "id": str(row.id),
             "workspace_id": str(row.workspace_id),
@@ -1509,11 +1530,15 @@ class PostgresDatabase(DatabaseInterface):
             "template_name": row.name,
             "marketplace": row.marketplace,
             "marketplace_key": row.marketplace,
+            "marketplace_label": self._marketplace_label(row.marketplace),
             "category": row.category,
             "sheet_name": row.sheet_name,
             "header_row": row.header_row,
+            "data_start_row": data_start,
             "file_name": row.file_name,
             "file_size": row.file_size,
+            "file_bytes": row.file_size,
+            "active": True,
             "config": cfg,
             "created_at": self._iso(row.created_at),
             "updated_at": self._iso(row.updated_at),
@@ -1522,6 +1547,13 @@ class PostgresDatabase(DatabaseInterface):
     def _to_run_dict(self, row: CatalogRunModel) -> Dict[str, Any]:
         summary = dict(row.summary or {})
         state_data = dict(row.state or {})
+        indexed_count = summary.get("indexed_product_count")
+        if indexed_count is None:
+            indexed_count = (
+                row.mapped_count
+                if state_data.get("input_type") == "marketplace_ready"
+                else 0
+            )
         return {
             "id": str(row.id),
             "workspace_id": str(row.workspace_id),
@@ -1535,11 +1567,13 @@ class PostgresDatabase(DatabaseInterface):
             or ([str(row.template_id)] if row.template_id else []),
             "source_file_name": row.source_file_name,
             "source_filename": row.source_file_name,
+            "source_bytes": int(state_data.get("source_bytes") or 0),
             "source_sheet": state_data.get("source_sheet") or "",
             "source_headers": state_data.get("source_headers") or [],
             "source_row_count": row.source_row_count,
             "source_rows": row.source_row_count,
             "mapped_count": row.mapped_count,
+            "indexed_product_count": int(indexed_count or 0),
             "ready_count": summary.get("ready_count", row.mapped_count),
             "review_count": summary.get("review_count", 0),
             "error_count": summary.get("error_count", 0),
@@ -1567,6 +1601,7 @@ class PostgresDatabase(DatabaseInterface):
             "template_id": str(row.template_id) if row.template_id else None,
             "file_name": row.file_name,
             "file_size": row.file_size,
+            "file_bytes": row.file_size,
             "summary": summary,
             "version_note": summary.get("version_note", ""),
             "created_by": row.created_by,
@@ -1641,7 +1676,7 @@ class PostgresDatabase(DatabaseInterface):
             db.query(WorkspaceMemberModel)
             .filter(
                 WorkspaceMemberModel.email == clean_email,
-                WorkspaceMemberModel.status == "invited",
+                WorkspaceMemberModel.status.in_(("pending", "invited")),
             )
             .all()
         )
@@ -1739,7 +1774,7 @@ class PostgresDatabase(DatabaseInterface):
         if member.role in ("owner", "admin"):
             return
         keys = set(member.marketplace_keys or [])
-        if keys and marketplace not in keys:
+        if marketplace not in keys:
             raise WorkspaceError(
                 403,
                 f"You do not have permission for marketplace '{marketplace}'.",
@@ -1850,6 +1885,7 @@ class PostgresDatabase(DatabaseInterface):
     ) -> Dict[str, Any]:
         with self._session_scope() as db:
             ws, me = self._resolve_workspace_member(db, user, workspace_id)
+            self._require_role(me, ("owner", "admin"))
             rows = (
                 db.query(WorkspaceMemberModel)
                 .filter(WorkspaceMemberModel.workspace_id == ws.id)
@@ -1866,19 +1902,28 @@ class PostgresDatabase(DatabaseInterface):
         user: UserRecord,
         email: str,
         full_name: str = "",
-        role: str = "editor",
+        role: str = "marketplace_manager",
         marketplace_keys: Optional[List[str]] = None,
         workspace_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         clean_email = str(email or "").strip().lower()
         if not clean_email or "@" not in clean_email:
             raise WorkspaceError(400, "Valid email address is required.")
-        clean_role = str(role or "editor").strip().lower()
+        clean_role = str(role or "marketplace_manager").strip().lower()
         if clean_role not in WORKSPACE_TEAM_ROLES or clean_role == "owner":
-            raise WorkspaceError(400, "Invited role must be admin, editor, or viewer.")
-        cleaned_markets = self._normalize_marketplace_keys(marketplace_keys)
-        if not cleaned_markets:
+            raise WorkspaceError(
+                400,
+                "Invited role must be admin, marketplace_manager, reviewer, editor, or viewer.",
+            )
+
+        if clean_role == "admin":
             cleaned_markets = list(WORKSPACE_MARKETPLACE_KEYS)
+        else:
+            cleaned_markets = self._normalize_marketplace_keys(marketplace_keys)
+            if not cleaned_markets:
+                raise WorkspaceError(
+                    400, "Select at least one configured marketplace for this role."
+                )
 
         with self._session_scope() as db:
             ws, actor = self._resolve_workspace_member(db, user, workspace_id)
@@ -1891,29 +1936,46 @@ class PostgresDatabase(DatabaseInterface):
                 )
                 .first()
             )
-            if existing:
+            if existing and existing.status == "active":
                 raise WorkspaceError(409, f"{clean_email} is already in this workspace.")
 
             existing_user = (
                 db.query(UserModel).filter(UserModel.email == clean_email).first()
             )
-            member = WorkspaceMemberModel(
-                workspace_id=ws.id,
-                user_id=existing_user.id if existing_user else None,
-                email=clean_email,
-                full_name=(full_name or (existing_user.full_name if existing_user else "") or clean_email.split("@")[0]),
-                role=clean_role,
-                marketplace_keys=cleaned_markets,
-                status="active" if existing_user else "invited",
-                invited_by=user.email,
+            resolved_name = (
+                full_name.strip()
+                if full_name and full_name.strip()
+                else ((existing_user.full_name if existing_user else "") or clean_email.split("@")[0])
             )
-            db.add(member)
+            target_status = "active" if (existing_user and existing_user.is_active) else "pending"
+
+            if existing is not None:
+                existing.user_id = existing_user.id if existing_user else None
+                existing.full_name = resolved_name
+                existing.role = clean_role
+                existing.marketplace_keys = cleaned_markets
+                existing.status = target_status
+                existing.invited_by = user.email
+                member = existing
+            else:
+                member = WorkspaceMemberModel(
+                    workspace_id=ws.id,
+                    user_id=existing_user.id if existing_user else None,
+                    email=clean_email,
+                    full_name=resolved_name,
+                    role=clean_role,
+                    marketplace_keys=cleaned_markets,
+                    status=target_status,
+                    invited_by=user.email,
+                )
+                db.add(member)
+
             db.flush()
             self._log_activity_tx(
                 db,
                 str(ws.id),
                 user,
-                "team_member_invited",
+                "teammate_invited",
                 "member",
                 str(member.id),
                 {"email": clean_email, "role": clean_role, "marketplace_keys": cleaned_markets},
@@ -1958,8 +2020,15 @@ class PostgresDatabase(DatabaseInterface):
                 if clean_role == "owner" and target.role != "owner":
                     raise WorkspaceError(400, "Cannot promote member to owner.")
                 target.role = clean_role
-            if marketplace_keys is not None:
-                target.marketplace_keys = self._normalize_marketplace_keys(marketplace_keys)
+            if target.role == "admin":
+                target.marketplace_keys = list(WORKSPACE_MARKETPLACE_KEYS)
+            elif marketplace_keys is not None:
+                cleaned_markets = self._normalize_marketplace_keys(marketplace_keys)
+                if not cleaned_markets and target.role != "owner":
+                    raise WorkspaceError(
+                        400, "Select at least one configured marketplace for this role."
+                    )
+                target.marketplace_keys = cleaned_markets
             if status is not None:
                 target.status = status.strip().lower()
             if full_name is not None:
@@ -1970,10 +2039,10 @@ class PostgresDatabase(DatabaseInterface):
                 db,
                 str(ws.id),
                 user,
-                "team_member_updated",
+                "teammate_permissions_updated",
                 "member",
                 str(target.id),
-                {"email": target.email, "role": target.role, "status": target.status},
+                {"email": target.email, "role": target.role, "status": target.status, "marketplace_keys": list(target.marketplace_keys or [])},
             )
             db.refresh(target)
             return self._to_member_dict(target)
@@ -2002,27 +2071,41 @@ class PostgresDatabase(DatabaseInterface):
                 raise WorkspaceError(400, "Workspace owner cannot be removed.")
 
             removed_email = target.email
-            db.delete(target)
+            if target.status in ("pending", "invited"):
+                db.delete(target)
+                action_name = "teammate_invite_cancelled"
+            else:
+                target.status = "suspended"
+                action_name = "teammate_deactivated"
+                db.flush()
+
             self._log_activity_tx(
                 db,
                 str(ws.id),
                 user,
-                "team_member_removed",
+                action_name,
                 "member",
                 valid_id,
                 {"email": removed_email},
             )
-            return {"ok": True, "removed_id": valid_id}
+            return {"ok": True, "removed_id": valid_id, "status": "deleted" if action_name == "teammate_invite_cancelled" else "suspended"}
 
     def list_workspace_activity(
         self,
         user: UserRecord,
         limit: int = 80,
         action_filter: Optional[str] = None,
+        q: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 25,
         workspace_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
+        start_dt, end_dt = self._parse_date_range(date_from, date_to)
         with self._session_scope() as db:
-            ws, _ = self._resolve_workspace_member(db, user, workspace_id)
+            ws, actor = self._resolve_workspace_member(db, user, workspace_id)
+            self._require_role(actor, ("owner", "admin"))
             query = db.query(WorkspaceActivityModel).filter(
                 WorkspaceActivityModel.workspace_id == ws.id
             )
@@ -2030,12 +2113,41 @@ class PostgresDatabase(DatabaseInterface):
                 query = query.filter(
                     WorkspaceActivityModel.action.ilike(f"%{action_filter.strip()}%")
                 )
+            if q and q.strip():
+                pat = f"%{q.strip()}%"
+                query = query.filter(
+                    or_(
+                        WorkspaceActivityModel.action.ilike(pat),
+                        WorkspaceActivityModel.actor_email.ilike(pat),
+                        WorkspaceActivityModel.actor_name.ilike(pat),
+                    )
+                )
+            if start_dt:
+                query = query.filter(WorkspaceActivityModel.created_at >= start_dt)
+            if end_dt:
+                query = query.filter(WorkspaceActivityModel.created_at < end_dt)
+
+            total = query.count()
+            safe_size = max(1, min(int(page_size or limit or 25), 100))
+            pages = max(1, (total + safe_size - 1) // safe_size)
+            safe_page = max(1, min(int(page or 1), pages))
             rows = (
                 query.order_by(WorkspaceActivityModel.created_at.desc())
-                .limit(max(1, min(int(limit or 80), 300)))
+                .offset((safe_page - 1) * safe_size)
+                .limit(safe_size)
                 .all()
             )
-            return [self._to_activity_dict(r) for r in rows]
+            serialized = [self._to_activity_dict(r) for r in rows]
+            return {
+                "activities": serialized,
+                "activity": serialized,
+                "events": serialized,
+                "total": total,
+                "page": safe_page,
+                "pages": pages,
+                "plan_name": "Freemium",
+                "history_days": 30,
+            }
 
     def record_workspace_activity(
         self,
@@ -2097,7 +2209,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             self._require_marketplace_access(member, clean_mp)
 
             cfg = get_config(env_file=None)
@@ -2202,7 +2314,7 @@ class PostgresDatabase(DatabaseInterface):
             raise WorkspaceError(400, "Invalid template ID.")
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             row = (
                 db.query(MarketplaceTemplateModel)
                 .filter(
@@ -2249,7 +2361,7 @@ class PostgresDatabase(DatabaseInterface):
             raise WorkspaceError(400, "Invalid template ID.")
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             row = (
                 db.query(MarketplaceTemplateModel)
                 .filter(
@@ -2359,8 +2471,12 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             self._require_marketplace_access(member, clean_mp)
+
+            state_dict = dict(state or {})
+            if source_file_bytes:
+                state_dict.setdefault("source_bytes", len(source_file_bytes))
 
             row = CatalogRunModel(
                 workspace_id=ws.id,
@@ -2372,7 +2488,7 @@ class PostgresDatabase(DatabaseInterface):
                 mapped_count=max(0, int(source_row_count or 0)),
                 status="draft",
                 summary=dict(summary or {}),
-                state=dict(state or {}),
+                state=state_dict,
                 created_by=user.email,
             )
             db.add(row)
@@ -2437,7 +2553,7 @@ class PostgresDatabase(DatabaseInterface):
             raise WorkspaceError(400, "Invalid run ID.")
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             row = (
                 db.query(CatalogRunModel)
                 .filter(
@@ -2448,6 +2564,7 @@ class PostgresDatabase(DatabaseInterface):
             )
             if not row:
                 raise WorkspaceError(404, "Catalog run not found.")
+            self._require_marketplace_access(member, row.marketplace)
 
             summary = dict(row.summary or {})
             state_data = dict(row.state or {})
@@ -2524,7 +2641,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             run_row = (
                 db.query(CatalogRunModel)
                 .filter(
@@ -2698,28 +2815,68 @@ class PostgresDatabase(DatabaseInterface):
                     }
                 )
 
+            media_counts: Dict[str, Dict[str, int]] = {}
+            for asset in (
+                db.query(MediaAssetModel)
+                .filter(MediaAssetModel.product_id.in_(p_ids))
+                .all()
+            ):
+                pid_key = str(asset.product_id)
+                c = media_counts.setdefault(
+                    pid_key, {"total": 0, "approved": 0, "pending": 0}
+                )
+                c["total"] += 1
+                if asset.status == "approved":
+                    c["approved"] += 1
+                elif asset.status == "pending_review":
+                    c["pending"] += 1
+
+            accounts_by_mp: Dict[str, str] = {}
+            for acct in (
+                db.query(MarketplaceAccountModel)
+                .filter(MarketplaceAccountModel.workspace_id == ws.id)
+                .all()
+            ):
+                accounts_by_mp.setdefault(acct.marketplace, acct.account_name)
+
             results: List[Dict[str, Any]] = []
             for p in products:
                 attrs = dict(p.attributes or {})
+                p_variants = variants_by_pid.get(str(p.id), [])
+                p_listings = listings_by_pid.get(str(p.id), [])
+                first_listing = p_listings[0] if p_listings else {}
+                skus = [v["variant_sku"] for v in p_variants if v.get("variant_sku")] or [p.sku]
+                m_counts = media_counts.get(str(p.id), {"total": 0, "approved": 0, "pending": 0})
                 results.append(
                     {
                         "id": str(p.id),
+                        "product_id": str(p.id),
+                        "listing_id": first_listing.get("id") or str(p.id),
                         "workspace_id": str(p.workspace_id),
                         "sku": p.sku,
+                        "sku_list": ", ".join(skus),
+                        "sku_count": len(skus),
                         "product_key": p.style_group_id or p.sku,
                         "style_group_id": p.style_group_id,
                         "title": p.title,
                         "brand": p.brand,
                         "category": p.category,
+                        "template_category": p.category,
                         "marketplace_primary": p.marketplace_primary,
                         "marketplace_key": p.marketplace_primary,
+                        "marketplace_label": self._marketplace_label(p.marketplace_primary),
+                        "seller_account_label": accounts_by_mp.get(p.marketplace_primary, "Not connected"),
                         "primary_image_url": p.primary_image_url,
                         "status": p.status,
+                        "listing_status": first_listing.get("status") or p.status or "In Catazo",
+                        "image_count": m_counts["total"],
+                        "approved_image_count": m_counts["approved"],
+                        "pending_image_count": m_counts["pending"],
                         "attributes": attrs,
                         "source_run_id": attrs.get("source_run_id"),
                         "template_id": attrs.get("template_id"),
-                        "variants": variants_by_pid.get(str(p.id), []),
-                        "listings": listings_by_pid.get(str(p.id), []),
+                        "variants": p_variants,
+                        "listings": p_listings,
                         "created_at": self._iso(p.created_at),
                         "updated_at": self._iso(p.updated_at),
                     }
@@ -2740,7 +2897,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
 
             run_row = None
             if valid_run:
@@ -2757,6 +2914,7 @@ class PostgresDatabase(DatabaseInterface):
                 str(run_row.template_id) if run_row and run_row.template_id else None
             )
             default_mp = run_row.marketplace if run_row else "myntra"
+            self._require_marketplace_access(member, default_mp)
 
             imported = 0
             for item in rows:
@@ -2892,6 +3050,10 @@ class PostgresDatabase(DatabaseInterface):
 
             if run_row:
                 run_row.mapped_count = max(int(run_row.mapped_count or 0), imported)
+                run_summary = dict(run_row.summary or {})
+                prev_indexed = int(run_summary.get("indexed_product_count") or 0)
+                run_summary["indexed_product_count"] = max(prev_indexed, imported)
+                run_row.summary = run_summary
 
             self._log_activity_tx(
                 db,
@@ -2937,7 +3099,7 @@ class PostgresDatabase(DatabaseInterface):
         valid_run = self._valid_uuid(run_id)
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
 
             cfg = get_config(env_file=None)
             rep_dir = cfg.output_dir / "reports" / str(ws.id)
@@ -3007,7 +3169,7 @@ class PostgresDatabase(DatabaseInterface):
             raise WorkspaceError(400, "Invalid report ID.")
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             row = (
                 db.query(ReportExportModel)
                 .filter(
@@ -3100,6 +3262,7 @@ class PostgresDatabase(DatabaseInterface):
         self,
         user: UserRecord,
         product_id: Optional[str] = None,
+        run_id: Optional[str] = None,
         unassigned: bool = False,
         status_filter: Optional[str] = None,
         limit: int = 120,
@@ -3117,6 +3280,23 @@ class PostgresDatabase(DatabaseInterface):
                 if not valid_pid:
                     raise WorkspaceError(400, "Invalid product ID.")
                 query = query.filter(MediaAssetModel.product_id == valid_pid)
+            elif run_id:
+                valid_run = self._valid_uuid(run_id)
+                if not valid_run:
+                    raise WorkspaceError(400, "Invalid run ID.")
+                prod_ids = [
+                    r[0]
+                    for r in db.query(MarketplaceListingModel.product_id)
+                    .filter(
+                        MarketplaceListingModel.workspace_id == ws.id,
+                        MarketplaceListingModel.last_run_id == valid_run,
+                    )
+                    .distinct()
+                    .all()
+                ]
+                if not prod_ids:
+                    return []
+                query = query.filter(MediaAssetModel.product_id.in_(prod_ids))
             if status_filter and status_filter.strip():
                 query = query.filter(MediaAssetModel.status == status_filter.strip().lower())
 
@@ -3161,6 +3341,13 @@ class PostgresDatabase(DatabaseInterface):
                 src_run = attrs.get("source_run_id")
                 if valid_run and src_run and str(src_run) != valid_run:
                     continue
+                img_urls = attrs.get("image_urls")
+                fallback_img = (
+                    str(img_urls[0]).strip()
+                    if isinstance(img_urls, list) and img_urls and img_urls[0]
+                    else ""
+                )
+                source_image_url = (p.primary_image_url or "").strip() or fallback_img
                 matches.append(
                     {
                         "product_id": str(p.id),
@@ -3171,6 +3358,7 @@ class PostgresDatabase(DatabaseInterface):
                         "category": p.category,
                         "marketplace_key": p.marketplace_primary,
                         "catalog_name": attrs.get("catalog_name") or "Catalog",
+                        "source_image_url": source_image_url,
                         "source_run_id": src_run,
                         "run_id": src_run,
                         "template_id": attrs.get("template_id"),
@@ -3198,12 +3386,13 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
 
             resolved_pid = self._valid_uuid(product_id) or self._valid_uuid(variant_id)
             resolved_sku = str(sku or "").strip()
-            if resolved_pid and not resolved_sku:
-                prod = (
+            linked_prod = None
+            if resolved_pid:
+                linked_prod = (
                     db.query(ProductModel)
                     .filter(
                         ProductModel.id == resolved_pid,
@@ -3211,10 +3400,10 @@ class PostgresDatabase(DatabaseInterface):
                     )
                     .first()
                 )
-                if prod:
-                    resolved_sku = prod.sku
-            elif not resolved_pid and resolved_sku:
-                prod = (
+                if linked_prod and not resolved_sku:
+                    resolved_sku = linked_prod.sku
+            elif resolved_sku:
+                linked_prod = (
                     db.query(ProductModel)
                     .filter(
                         ProductModel.workspace_id == ws.id,
@@ -3222,8 +3411,10 @@ class PostgresDatabase(DatabaseInterface):
                     )
                     .first()
                 )
-                if prod:
-                    resolved_pid = str(prod.id)
+                if linked_prod:
+                    resolved_pid = str(linked_prod.id)
+            if linked_prod is not None:
+                self._require_marketplace_access(member, linked_prod.marketplace_primary)
 
             cfg = get_config(env_file=None)
             media_dir = cfg.upload_dir / "media_studio" / str(ws.id)
@@ -3300,7 +3491,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_REVIEW_ROLES)
             rows = (
                 db.query(MediaAssetModel)
                 .filter(
@@ -3309,6 +3500,15 @@ class PostgresDatabase(DatabaseInterface):
                 )
                 .all()
             )
+            linked_pids = [r.product_id for r in rows if r.product_id]
+            if linked_pids:
+                prods = (
+                    db.query(ProductModel)
+                    .filter(ProductModel.id.in_(linked_pids))
+                    .all()
+                )
+                for p in prods:
+                    self._require_marketplace_access(member, p.marketplace_primary)
             for row in rows:
                 row.status = clean_status
             db.flush()
@@ -3341,7 +3541,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             prod = (
                 db.query(ProductModel)
                 .filter(
@@ -3352,6 +3552,9 @@ class PostgresDatabase(DatabaseInterface):
             )
             if not prod:
                 raise WorkspaceError(404, "Target product SKU not found.")
+            self._require_marketplace_access(
+                member, marketplace_key or prod.marketplace_primary
+            )
 
             rows = (
                 db.query(MediaAssetModel)
@@ -3407,7 +3610,7 @@ class PostgresDatabase(DatabaseInterface):
 
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             self._require_marketplace_access(member, clean_mp)
 
             enc = self._encrypt_credentials(credentials) if credentials else ""
@@ -3442,7 +3645,7 @@ class PostgresDatabase(DatabaseInterface):
             raise WorkspaceError(400, "Invalid account ID.")
         with self._session_scope() as db:
             ws, member = self._resolve_workspace_member(db, user, workspace_id)
-            self._require_role(member, ("owner", "admin", "editor"))
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
             row = (
                 db.query(MarketplaceAccountModel)
                 .filter(
@@ -3453,6 +3656,7 @@ class PostgresDatabase(DatabaseInterface):
             )
             if not row:
                 raise WorkspaceError(404, "Marketplace account not found.")
+            self._require_marketplace_access(member, row.marketplace)
             name = row.account_name
             db.delete(row)
             self._log_activity_tx(
@@ -3465,3 +3669,143 @@ class PostgresDatabase(DatabaseInterface):
                 {"account_name": name},
             )
             return {"ok": True, "deleted_id": valid_id}
+
+    # --- Email OTP Authentication ---
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+    def create_auth_otp(
+        self,
+        email: str,
+        code_hash: str,
+        expires_at: datetime,
+        max_attempts: int = 5,
+        cooldown_seconds: int = 60,
+        purpose: str = "login",
+    ) -> None:
+        clean_email = str(email or "").strip().lower()
+        if not clean_email or "@" not in clean_email:
+            raise WorkspaceError(400, "Enter a valid email address.")
+        now = _utc_now()
+
+        with self._session_scope() as db:
+            latest = (
+                db.query(AuthOtpModel)
+                .filter(
+                    AuthOtpModel.email == clean_email,
+                    AuthOtpModel.purpose == purpose,
+                    AuthOtpModel.consumed_at.is_(None),
+                )
+                .order_by(AuthOtpModel.created_at.desc())
+                .first()
+            )
+            if latest and cooldown_seconds > 0:
+                created_at = self._ensure_utc(latest.created_at)
+                elapsed = (now - created_at).total_seconds()
+                if elapsed < cooldown_seconds:
+                    remaining = max(1, int(cooldown_seconds - elapsed))
+                    raise WorkspaceError(
+                        429,
+                        f"Please wait {remaining}s before requesting a new verification code.",
+                    )
+
+            active_rows = (
+                db.query(AuthOtpModel)
+                .filter(
+                    AuthOtpModel.email == clean_email,
+                    AuthOtpModel.purpose == purpose,
+                    AuthOtpModel.consumed_at.is_(None),
+                )
+                .all()
+            )
+            for stale in active_rows:
+                stale.consumed_at = now
+
+            db.add(
+                AuthOtpModel(
+                    email=clean_email,
+                    purpose=purpose,
+                    code_hash=code_hash,
+                    attempts=0,
+                    max_attempts=max(1, int(max_attempts)),
+                    expires_at=self._ensure_utc(expires_at),
+                )
+            )
+            db.flush()
+
+    def verify_and_consume_auth_otp(
+        self,
+        email: str,
+        code: str,
+        verify_fn: Callable[[str, str], bool],
+        purpose: str = "login",
+    ) -> None:
+        clean_email = str(email or "").strip().lower()
+        clean_code = str(code or "").strip()
+        if not clean_email or not clean_code:
+            raise WorkspaceError(400, "Email and verification code are required.")
+        now = _utc_now()
+
+        err_status: Optional[int] = None
+        err_msg: str = ""
+        with self._session_scope() as db:
+            row = (
+                db.query(AuthOtpModel)
+                .filter(
+                    AuthOtpModel.email == clean_email,
+                    AuthOtpModel.purpose == purpose,
+                    AuthOtpModel.consumed_at.is_(None),
+                )
+                .order_by(AuthOtpModel.created_at.desc())
+                .first()
+            )
+            if not row:
+                err_status, err_msg = 400, "No active verification code found. Request a new code."
+            elif self._ensure_utc(row.expires_at) <= now:
+                row.consumed_at = now
+                err_status, err_msg = 400, "This verification code has expired. Request a new one."
+            elif row.attempts >= row.max_attempts:
+                row.consumed_at = now
+                err_status, err_msg = 429, "Too many failed attempts. Request a new verification code."
+            elif not verify_fn(clean_code, row.code_hash):
+                row.attempts += 1
+                if row.attempts >= row.max_attempts:
+                    row.consumed_at = now
+                    err_status, err_msg = 429, "Too many failed attempts. Request a new verification code."
+                else:
+                    err_status, err_msg = 400, "Incorrect verification code. Please check and try again."
+            else:
+                row.consumed_at = now
+
+        if err_status is not None:
+            raise WorkspaceError(err_status, err_msg)
+
+    def get_or_create_email_user(
+        self, email: str, full_name: Optional[str] = None
+    ) -> UserRecord:
+        clean_email = str(email or "").strip().lower()
+        if not clean_email or "@" not in clean_email:
+            raise WorkspaceError(400, "Valid email address is required.")
+
+        with self._session_scope() as db:
+            row = db.query(UserModel).filter(UserModel.email == clean_email).first()
+            if row is not None:
+                if not row.is_active:
+                    raise WorkspaceError(403, "This user account is inactive.")
+                if full_name and full_name.strip() and not row.full_name:
+                    row.full_name = full_name.strip()
+                    db.flush()
+                    db.refresh(row)
+                return self._to_user_record(row)
+
+            row = UserModel(
+                email=clean_email,
+                full_name=full_name.strip() if full_name and full_name.strip() else None,
+                password_hash=None,
+                is_active=True,
+            )
+            db.add(row)
+            db.flush()
+            db.refresh(row)
+            return self._to_user_record(row)

@@ -92,12 +92,19 @@ def test_config_masks_secrets_and_validates_required():
         credentials_encryption_key="super-secret-fernet",
         gemini_api_key="super-secret-gemini",
         imgbb_api_key="super-secret-imgbb",
+        resend_api_key="re_super_secret",
+        smtp_password="smtp-super-secret",
     )
 
     text = repr(cfg)
     assert "super-secret" not in text
+    assert "re_super_secret" not in text
     assert cfg.safe_summary()["gemini_api_key"] == "***"
-    cfg.validate_required(["jwt_secret", "credentials_encryption_key", "gemini_api_key"])
+    assert cfg.safe_summary()["resend_api_key"] == "***"
+    assert cfg.safe_summary()["smtp_password"] == "***"
+    assert cfg.resend_smtp_host == "smtp.resend.com"
+    assert cfg.resend_smtp_user == "resend"
+    cfg.validate_required(["jwt_secret", "credentials_encryption_key", "gemini_api_key", "resend_api_key"])
 
     incomplete = Config(jwt_secret="")
     with pytest.raises(ValueError, match="jwt_secret"):

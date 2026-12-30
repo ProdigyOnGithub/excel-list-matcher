@@ -596,13 +596,15 @@ def _inspect_uploaded_template(
         parsed = parser.parse(
             str(tmp_path),
             sheet_name=sheet_name.strip() if sheet_name and sheet_name.strip() else None,
-            header_row_index=(int(header_row) - 1) if header_row and int(header_row) > 0 else None,
+            header_row=(int(header_row) - 1) if header_row and int(header_row) > 0 else None,
         )
         return (
             parsed.sheet_name or "Sheet1",
             max(1, int(header_row or (parsed.header_row_index + 1))),
             list(parsed.target_columns or []),
         )
+    except (ValueError, KeyError, FileNotFoundError):
+        return (sheet_name or "Sheet1", max(1, int(header_row or 1)), [])
     except Exception:
         return (sheet_name or "Sheet1", max(1, int(header_row or 1)), [])
     finally:

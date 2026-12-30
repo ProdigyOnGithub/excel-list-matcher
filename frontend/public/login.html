@@ -37,19 +37,21 @@
     </div>
     <section class="card">
       <div class="eyebrow">MARKETPLACE OPERATIONS</div>
-      <h1 id="heading">Sign in to Catazo</h1>
-      <p class="sub" id="description">Enter your work email and password to open your catalog workspace.</p>
-      <form id="auth-form">
-        <div id="name-field" hidden>
-          <label for="full-name">Full name</label>
-          <input id="full-name" type="text" autocomplete="name" placeholder="Aria Sharma" style="margin-bottom:14px">
+      <h1 id="heading">Sign in or create an account</h1>
+      <p class="sub" id="description">Use your work email. We'll send a one-time verification code. No password needed.</p>
+      <form id="email-form">
+        <div id="email-step">
+          <label for="email">Work email</label>
+          <input id="email" type="email" autocomplete="username" placeholder="name@company.com" required>
+          <button id="continue" type="submit">Continue with email →</button>
         </div>
-        <label for="email">Work email</label>
-        <input id="email" type="email" autocomplete="username" placeholder="name@company.com" required style="margin-bottom:14px">
-        <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" minlength="6" placeholder="••••••••" required>
-        <button id="submit-btn" type="submit">Sign in →</button>
-        <button class="secondary" id="toggle-mode" type="button">Create a new account</button>
+        <div id="code-step" hidden>
+          <label for="code">6-digit verification code</label>
+          <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="000000">
+          <button id="verify" type="submit">Verify and continue</button>
+          <button class="secondary" id="resend-code" type="button">Resend verification code</button>
+          <button class="secondary" id="change-email" type="button">Use a different email</button>
+        </div>
       </form>
       <div class="status" id="status" role="status" aria-live="polite"></div>
     </section>
@@ -61,7 +63,7 @@
       const params = new URLSearchParams(location.search);
       let next = params.get("next") || "/";
       if (!next.startsWith("/") || next.startsWith("//")) next = "/";
-      let mode = "login";
+      let email = "";
       const status = (message, error=false) => { $("status").textContent = message; $("status").classList.toggle("error", error); };
       const go = path => location.replace(path);
       const routeAfterSignIn = async (token) => {
@@ -89,43 +91,84 @@
         if (meRes.ok) { await routeAfterSignIn(existingToken); return; }
       } catch (_) {}
 
-      $("toggle-mode").addEventListener("click", () => {
-        mode = mode === "login" ? "register" : "login";
-        const isReg = mode === "register";
-        $("name-field").hidden = !isReg;
-        $("heading").textContent = isReg ? "Create your Catazo account" : "Sign in to Catazo";
-        $("description").textContent = isReg ? "Set up your account to launch or join a marketplace catalog workspace." : "Enter your work email and password to open your catalog workspace.";
-        $("submit-btn").textContent = isReg ? "Create account →" : "Sign in →";
-        $("toggle-mode").textContent = isReg ? "Already have an account? Sign in" : "Create a new account";
-        $("password").setAttribute("autocomplete", isReg ? "new-password" : "current-password");
-        status("");
+      const sendOtp = async () => {
+        status("Sending your sign-in code…");
+        const response = await fetch("/auth/otp/request", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
+          body: JSON.stringify({ email })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data?.detail || data?.error || "We couldn't send a code to this email.");
+        $("email-step").hidden = true;
+        $("code-step").hidden = false;
+        $("email").required = false;
+        $("code").required = true;
+        $("heading").textContent = "Check your inbox";
+        $("description").textContent = "Enter the 6-digit code sent to " + email + ".";
+        $("code").focus();
+        status(data.delivery === "console"
+          ? "Development mode: check the backend server terminal for your 6-digit code."
+          : "The verification code is on its way.");
+      };
+
+      $("email-form").addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!$("code-step").hidden) {
+          $("verify").disabled = true;
+          status("Verifying your code…");
+          try {
+            const response = await fetch("/auth/otp/verify", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json", "Accept": "application/json" },
+              body: JSON.stringify({ email, code: $("code").value.trim() })
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data?.detail || data?.error || "That code could not be verified. Try again.");
+            if (data.access_token) localStorage.setItem("catazo_token", data.access_token);
+            await routeAfterSignIn(data.access_token || "");
+          } catch (error) {
+            status(error.message || "That code could not be verified. Try again.", true);
+          } finally {
+            $("verify").disabled = false;
+          }
+          return;
+        }
+
+        email = $("email").value.trim().toLowerCase();
+        $("continue").disabled = true;
+        try {
+          await sendOtp();
+        } catch (error) {
+          status(error.message || "We couldn't send a code to this email.", true);
+        } finally {
+          $("continue").disabled = false;
+        }
       });
 
-      $("auth-form").addEventListener("submit", async event => {
-        event.preventDefault();
-        const email = $("email").value.trim().toLowerCase();
-        const password = $("password").value;
-        const full_name = $("full-name").value.trim();
-        $("submit-btn").disabled = true;
-        status(mode === "register" ? "Creating account…" : "Signing in…");
+      $("resend-code").addEventListener("click", async () => {
+        if (!email) return;
+        $("resend-code").disabled = true;
         try {
-          const endpoint = mode === "register" ? "/auth/register" : "/auth/login";
-          const payload = mode === "register" ? { email, password, full_name: full_name || null } : { email, password };
-          const response = await fetch(endpoint, {
-            method: "POST",
-            credentials: "same-origin",
-            headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          const data = await response.json();
-          if (!response.ok) throw new Error(data?.detail || data?.error || "Authentication failed.");
-          if (data.access_token) localStorage.setItem("catazo_token", data.access_token);
-          await routeAfterSignIn(data.access_token || "");
+          await sendOtp();
         } catch (error) {
-          status(error.message || "Authentication failed. Check your credentials.", true);
+          status(error.message || "Please wait before requesting another code.", true);
         } finally {
-          $("submit-btn").disabled = false;
+          $("resend-code").disabled = false;
         }
+      });
+
+      $("change-email").addEventListener("click", () => {
+        $("email-step").hidden = false;
+        $("code-step").hidden = true;
+        $("email").required = true;
+        $("code").required = false;
+        $("heading").textContent = "Sign in or create an account";
+        $("description").textContent = "Use your work email. We'll send a one-time verification code. No password needed.";
+        $("code").value = "";
+        status("");
       });
     })();
   </script>

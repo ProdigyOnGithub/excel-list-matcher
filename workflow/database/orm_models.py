@@ -39,12 +39,28 @@ class UserModel(Base):
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String(255), unique=True, nullable=False, index=True)
     full_name = Column(String(255), nullable=True)
-    password_hash = Column(String(255), nullable=False)
+    password_hash = Column(String(255), nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
     updated_at = Column(
         DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now
     )
+
+
+class AuthOtpModel(Base):
+    """Single-use hashed Email OTP verification codes for passwordless sign-in."""
+
+    __tablename__ = "auth_otp_codes"
+
+    id = Column(String(36), primary_key=True, default=_uuid_str)
+    email = Column(String(255), nullable=False, index=True)
+    purpose = Column(String(40), nullable=False, default="login")
+    code_hash = Column(String(128), nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=5)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    consumed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utc_now)
 
 
 class TemplateModel(Base):

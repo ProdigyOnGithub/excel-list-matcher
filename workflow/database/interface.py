@@ -1,7 +1,8 @@
 """Abstract database contract for users, templates, mappings, files, credentials, and images."""
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from workflow.schemas import (
     GeneratedSKUImageRecord,
@@ -396,9 +397,14 @@ class DatabaseInterface(ABC):
         user: UserRecord,
         limit: int = 80,
         action_filter: Optional[str] = None,
+        q: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 25,
         workspace_id: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """Return workspace audit activity entries."""
+    ) -> Dict[str, Any]:
+        """Return paginated workspace audit activity entries and plan history window."""
 
     @abstractmethod
     def record_workspace_activity(
@@ -607,6 +613,7 @@ class DatabaseInterface(ABC):
         self,
         user: UserRecord,
         product_id: Optional[str] = None,
+        run_id: Optional[str] = None,
         unassigned: bool = False,
         status_filter: Optional[str] = None,
         limit: int = 120,
@@ -696,3 +703,32 @@ class DatabaseInterface(ABC):
         self, user: UserRecord, account_id: str, workspace_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """Remove a workspace marketplace seller account."""
+
+    # --- Email OTP Authentication ---
+    @abstractmethod
+    def create_auth_otp(
+        self,
+        email: str,
+        code_hash: str,
+        expires_at: datetime,
+        max_attempts: int = 5,
+        cooldown_seconds: int = 60,
+        purpose: str = "login",
+    ) -> None:
+        """Store a single-use hashed OTP for email authentication with resend cooldown."""
+
+    @abstractmethod
+    def verify_and_consume_auth_otp(
+        self,
+        email: str,
+        code: str,
+        verify_fn: Callable[[str, str], bool],
+        purpose: str = "login",
+    ) -> None:
+        """Validate latest active OTP for email, increment attempt counter on mismatch, and consume."""
+
+    @abstractmethod
+    def get_or_create_email_user(
+        self, email: str, full_name: Optional[str] = None
+    ) -> UserRecord:
+        """Return existing active user by email or create a new passwordless account."""

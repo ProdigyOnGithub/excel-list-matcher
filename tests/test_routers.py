@@ -24,8 +24,10 @@ from workflow.image_pipeline import (
     SKUImageGenerationService,
 )
 from workflow.marketplace_upload import MarketplaceUploader, MarketplaceUploaderFactory
+from workflow.mail import MailProvider
 from workflow.routers import (
     get_db_service,
+    get_email_sender,
     get_image_service,
     get_mapping_engine,
     get_mapping_suggester,
@@ -85,6 +87,7 @@ class InMemoryDatabase(DatabaseInterface):
         self.ws_media: Dict[str, Dict[str, Any]] = {}
         self.ws_reports: Dict[str, Dict[str, Any]] = {}
         self.ws_accounts: Dict[str, Dict[str, Any]] = {}
+        self.otp_rows: List[Dict[str, Any]] = []
 
     def _next_id(self) -> int:
         self._seq += 1
@@ -584,10 +587,12 @@ class InMemoryDatabase(DatabaseInterface):
         ws, me = self._ws_ctx(user, workspace_id)
         return {"members": [m for m in self.ws_members.values() if m["workspace_id"] == ws["id"]], "current_member": me}
 
-    def invite_workspace_member(self, user: UserRecord, email: str, full_name: str = "", role: str = "editor", marketplace_keys: Optional[List[str]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
-        ws, _ = self._ws_ctx(user, workspace_id)
+    def invite_workspace_member(self, user: UserRecord, email: str, full_name: str = "", role: str = "marketplace_manager", marketplace_keys: Optional[List[str]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, actor = self._ws_ctx(user, workspace_id)
+        if actor["role"] not in ("owner", "admin"):
+            raise WorkspaceError(403, "Forbidden")
         mid = str(uuid.uuid4())
-        m = {"id": mid, "workspace_id": ws["id"], "user_id": None, "email": email.lower(), "name": full_name or email, "full_name": full_name or email, "role": role, "marketplace_keys": list(marketplace_keys or WORKSPACE_MARKETPLACE_KEYS), "status": "invited", "created_at": datetime.now(timezone.utc).isoformat()}
+        m = {"id": mid, "workspace_id": ws["id"], "user_id": None, "email": email.lower(), "name": full_name or email, "full_name": full_name or email, "role": role, "marketplace_keys": list(marketplace_keys or WORKSPACE_MARKETPLACE_KEYS), "status": "pending", "created_at": datetime.now(timezone.utc).isoformat()}
         self.ws_members[mid] = m
         return m
 
@@ -604,12 +609,19 @@ class InMemoryDatabase(DatabaseInterface):
 
     def remove_workspace_member(self, user: UserRecord, member_id: str, workspace_id: Optional[str] = None) -> Dict[str, Any]:
         self._ws_ctx(user, workspace_id)
-        del self.ws_members[member_id]
-        return {"ok": True, "removed_id": member_id}
+        m = self.ws_members[member_id]
+        if m["status"] == "pending":
+            del self.ws_members[member_id]
+            return {"ok": True, "removed_id": member_id, "status": "deleted"}
+        m["status"] = "suspended"
+        return {"ok": True, "removed_id": member_id, "status": "suspended"}
 
-    def list_workspace_activity(self, user: UserRecord, limit: int = 80, action_filter: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_workspace_activity(self, user: UserRecord, limit: int = 80, action_filter: Optional[str] = None, q: Optional[str] = None, date_from: Optional[str] = None, date_to: Optional[str] = None, page: int = 1, page_size: int = 25, workspace_id: Optional[str] = None) -> Dict[str, Any]:
         ws, _ = self._ws_ctx(user, workspace_id)
-        return [a for a in self.ws_activity if a["workspace_id"] == ws["id"]][:limit]
+        items = [a for a in self.ws_activity if a["workspace_id"] == ws["id"]]
+        if q:
+            items = [a for a in items if q.lower() in (a.get("action", "") + " " + a.get("actor_email", "")).lower()]
+        return {"activities": items[:page_size], "activity": items[:page_size], "events": items[:page_size], "total": len(items), "page": page, "pages": 1, "plan_name": "Freemium", "history_days": 30}
 
     def record_workspace_activity(self, user: UserRecord, action: str, target_type: Optional[str] = None, target_id: Optional[str] = None, details: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
         ws, _ = self._ws_ctx(user, workspace_id)
@@ -726,9 +738,10 @@ class InMemoryDatabase(DatabaseInterface):
         assets = [a for a in self.ws_media.values() if a["workspace_id"] == ws["id"]]
         return {"stats": {"total": len(assets), "approved": len([a for a in assets if a["review_status"] == "approved"]), "pending": len([a for a in assets if a["review_status"] == "pending_review"]), "generated": len([a for a in assets if a["asset_type"] == "ai_generated"])}, "marketplaces": [], "timeline": []}
 
-    def list_media_assets(self, user: UserRecord, product_id: Optional[str] = None, unassigned: bool = False, status_filter: Optional[str] = None, limit: int = 120, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_media_assets(self, user: UserRecord, product_id: Optional[str] = None, run_id: Optional[str] = None, unassigned: bool = False, status_filter: Optional[str] = None, limit: int = 120, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         ws, _ = self._ws_ctx(user, workspace_id)
-        return [{k: v for k, v in a.items() if k != "image_data"} for a in self.ws_media.values() if a["workspace_id"] == ws["id"] and (not product_id or a.get("product_id") == product_id)]
+        run_pids = {p["id"] for p in self.ws_products.values() if run_id and p.get("source_run_id") == run_id}
+        return [{k: v for k, v in a.items() if k != "image_data"} for a in self.ws_media.values() if a["workspace_id"] == ws["id"] and (not product_id or a.get("product_id") == product_id) and (not run_id or a.get("product_id") in run_pids)]
 
     def lookup_media_targets(self, user: UserRecord, query: str, marketplace_key: Optional[str] = None, run_id: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         ws, _ = self._ws_ctx(user, workspace_id)
@@ -776,6 +789,51 @@ class InMemoryDatabase(DatabaseInterface):
         self._ws_ctx(user, workspace_id)
         del self.ws_accounts[account_id]
         return {"ok": True}
+
+    def create_auth_otp(self, email: str, code_hash: str, expires_at: datetime, max_attempts: int = 5, cooldown_seconds: int = 60, purpose: str = "login") -> None:
+        clean_email = email.strip().lower()
+        now = datetime.now(timezone.utc)
+        for row in reversed(self.otp_rows):
+            if row["email"] == clean_email and row["purpose"] == purpose and row["consumed_at"] is None:
+                elapsed = (now - row["created_at"]).total_seconds()
+                if cooldown_seconds > 0 and elapsed < cooldown_seconds:
+                    raise WorkspaceError(429, f"Please wait {int(cooldown_seconds - elapsed)}s before requesting a new verification code.")
+                break
+        for row in self.otp_rows:
+            if row["email"] == clean_email and row["purpose"] == purpose and row["consumed_at"] is None:
+                row["consumed_at"] = now
+        self.otp_rows.append({"email": clean_email, "purpose": purpose, "code_hash": code_hash, "attempts": 0, "max_attempts": max_attempts, "expires_at": expires_at, "consumed_at": None, "created_at": now})
+
+    def verify_and_consume_auth_otp(self, email: str, code: str, verify_fn, purpose: str = "login") -> None:
+        clean_email = email.strip().lower()
+        now = datetime.now(timezone.utc)
+        target = None
+        for row in reversed(self.otp_rows):
+            if row["email"] == clean_email and row["purpose"] == purpose and row["consumed_at"] is None:
+                target = row
+                break
+        if target is None:
+            raise WorkspaceError(400, "No active verification code found. Request a new code.")
+        if target["expires_at"] <= now:
+            target["consumed_at"] = now
+            raise WorkspaceError(400, "This verification code has expired. Request a new one.")
+        if target["attempts"] >= target["max_attempts"]:
+            target["consumed_at"] = now
+            raise WorkspaceError(429, "Too many failed attempts. Request a new verification code.")
+        if not verify_fn(code.strip(), target["code_hash"]):
+            target["attempts"] += 1
+            if target["attempts"] >= target["max_attempts"]:
+                target["consumed_at"] = now
+                raise WorkspaceError(429, "Too many failed attempts. Request a new verification code.")
+            raise WorkspaceError(400, "Incorrect verification code. Please check and try again.")
+        target["consumed_at"] = now
+
+    def get_or_create_email_user(self, email: str, full_name: Optional[str] = None) -> UserRecord:
+        clean_email = email.strip().lower()
+        for entry in self.users.values():
+            if entry["record"].email == clean_email:
+                return entry["record"]
+        return self.create_user(email=clean_email, password="", full_name=full_name)
 
 
 class _FakeGenerator(ImageGenerator):
@@ -841,6 +899,26 @@ class _StubMockUploader(MarketplaceUploader):
         )
 
 
+class _FakeMailer(MailProvider):
+    def __init__(self) -> None:
+        self.sent_otps: List[Tuple[str, str]] = []
+        self.sent_invites: List[Tuple[str, str]] = []
+
+    def is_configured(self) -> bool:
+        return True
+
+    def send_email(self, to_email: str, subject: str, text_body: str, html_body: str) -> str:
+        return "resend_smtp"
+
+    def send_otp(self, to_email: str, code: str, expire_minutes: int = 10) -> str:
+        self.sent_otps.append((to_email, code))
+        return "resend_smtp"
+
+    def send_invite(self, to_email: str, workspace_name: str, inviter_email: str, login_url: str) -> bool:
+        self.sent_invites.append((to_email, workspace_name))
+        return True
+
+
 def _excel_bytes(df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
     df.to_excel(buf, index=False)
@@ -859,11 +937,14 @@ def router_client(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("config.config", test_cfg)
     monkeypatch.setattr("workflow.routers.dependencies.config", test_cfg)
+    monkeypatch.setattr("workflow.routers.auth.config", test_cfg)
+    monkeypatch.setattr("workflow.routers.auth.get_config", lambda env_file=None: test_cfg)
     monkeypatch.setattr("workflow.routers.matching.config", test_cfg)
     monkeypatch.setattr("workflow.routers.image_generation.config", test_cfg)
     monkeypatch.setattr("api.config", test_cfg)
 
     fake_db = InMemoryDatabase()
+    fake_mailer = _FakeMailer()
     fake_host = _FakeHost()
     img_service = SKUImageGenerationService(
         pipeline=ImageGenerationPipeline(generator=_FakeGenerator(), host=fake_host)
@@ -874,6 +955,7 @@ def router_client(tmp_path, monkeypatch):
 
     test_app = api.create_app()
     test_app.dependency_overrides[get_db_service] = lambda: fake_db
+    test_app.dependency_overrides[get_email_sender] = lambda: fake_mailer
     test_app.dependency_overrides[get_template_parser] = lambda: parser
     test_app.dependency_overrides[get_mapping_suggester] = lambda: suggester
     test_app.dependency_overrides[get_mapping_engine] = lambda: engine
@@ -1171,26 +1253,33 @@ def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
     assert client.get("/api/billing", headers=ws_headers).json()["plan"]["code"] == "free"
     assert client.get("/api/invoices", headers=ws_headers).json()["invoices"] == []
 
-    # Team invite & activity
+    # Team invite (using frontend marketplace_manager role) & enhanced activity payload
     inv = client.post(
         "/api/team",
         headers=ws_headers,
-        json={"email": "editor@catazo.com", "full_name": "Ed", "role": "editor", "marketplace_keys": ["myntra"]},
+        json={"email": "manager@catazo.com", "full_name": "Mgr", "role": "marketplace_manager", "marketplace_keys": ["myntra"]},
     )
     assert inv.status_code == 201
+    assert inv.json()["member"]["status"] == "pending"
     assert len(client.get("/api/team", headers=ws_headers).json()["members"]) == 2
-    assert len(client.get("/api/activity", headers=ws_headers).json()["activity"]) >= 0
+    act = client.get("/api/activity?page=1&page_size=25", headers=ws_headers).json()
+    assert isinstance(act["activities"], list)
+    assert act["plan_name"] == "Freemium"
+    assert act["history_days"] == 30
+    assert "total" in act and "pages" in act
 
-    # Upload workspace template -> create run -> import products -> save catalog version
+    # Upload workspace template with explicit header_row -> verifies TemplateParser.parse(header_row=...)
     tpl_bytes = _excel_bytes(pd.DataFrame([{"SKU": "", "Title": "", "Image 1": "", "Image 2": ""}]))
     tpl_resp = client.post(
         "/api/templates",
         headers=ws_headers,
-        data={"marketplace_key": "myntra", "category": "Apparel", "template_name": "Myntra Apparel"},
+        data={"marketplace_key": "myntra", "category": "Apparel", "template_name": "Myntra Apparel", "header_row": "1"},
         files={"file": ("ws_tpl.xlsx", tpl_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert tpl_resp.status_code == 201
-    tpl_id = tpl_resp.json()["template"]["id"]
+    tpl_json = tpl_resp.json()["template"]
+    assert tpl_json["config"]["headers"] == ["SKU", "Title", "Image 1", "Image 2"]
+    tpl_id = tpl_json["id"]
     assert client.get(f"/api/templates/{tpl_id}", headers=ws_headers).status_code == 200
 
     run_resp = client.post(
@@ -1259,3 +1348,53 @@ def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
     acct_id = acct_resp.json()["account"]["id"]
     assert len(client.get("/api/marketplace-accounts", headers=ws_headers).json()["accounts"]) == 1
     assert client.delete(f"/api/marketplace-accounts?id={acct_id}", headers=ws_headers).status_code == 200
+
+
+def test_email_otp_authentication_flow_and_rate_limits(router_client):
+    client, fake_db, _, _ = router_client
+
+    # Request 6-digit OTP via email
+    req_resp = client.post("/auth/otp/request", json={"email": "otpuser@catazo.com"})
+    assert req_resp.status_code == 200
+    body = req_resp.json()
+    assert body["ok"] is True
+    assert body["delivery"] == "resend_smtp"
+    assert len(fake_db.otp_rows) == 1
+
+    # Retrieve code captured by backend mailer stub (never leaked in HTTP response)
+    code_used = None
+    # Verify cooldown rejects immediate resend
+    resend_resp = client.post("/auth/otp/request", json={"email": "otpuser@catazo.com"})
+    assert resend_resp.status_code == 429
+
+    # Wrong OTP fails and increments attempts
+    bad_verify = client.post("/auth/otp/verify", json={"email": "otpuser@catazo.com", "code": "000000"})
+    # Guard against 1-in-1M collision with "000000"
+    if bad_verify.status_code != 200:
+        assert bad_verify.status_code == 400
+        assert fake_db.otp_rows[-1]["attempts"] == 1
+        # Extract code directly from test app override mailer
+        mailer_fn = client.app.dependency_overrides[get_email_sender]
+        code_used = mailer_fn().sent_otps[-1][1]
+        ok_verify = client.post(
+            "/auth/otp/verify",
+            json={"email": "otpuser@catazo.com", "code": code_used, "full_name": "OTP User"},
+        )
+        assert ok_verify.status_code == 200
+    else:
+        ok_verify = bad_verify
+
+    data = ok_verify.json()
+    assert data["user"]["email"] == "otpuser@catazo.com"
+    assert "access_token" in data
+    assert "catazo_token" in client.cookies
+
+    # Re-using consumed OTP fails
+    if code_used:
+        replay = client.post("/auth/otp/verify", json={"email": "otpuser@catazo.com", "code": code_used})
+        assert replay.status_code == 400
+
+    # Authenticated /auth/me works via cookie or Bearer header
+    me_resp = client.get("/auth/me", headers={"Authorization": f"Bearer {data['access_token']}"})
+    assert me_resp.status_code == 200
+    assert me_resp.json()["email"] == "otpuser@catazo.com"

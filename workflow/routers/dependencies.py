@@ -18,6 +18,7 @@ from workflow.image_pipeline import (
     NanoBananaAngleGenerator,
     SKUImageGenerationService,
 )
+from workflow.mail import MailProvider, ResendMailProvider
 from workflow.suggester import (
     AmazonKnowledgePack,
     MappingSuggester,
@@ -48,6 +49,12 @@ def get_optional_workspace_id(
 def raise_workspace_http_error(exc: WorkspaceError) -> None:
     """Convert domain WorkspaceError into a FastAPI HTTPException."""
     raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@lru_cache(maxsize=1)
+def get_email_sender() -> MailProvider:
+    """Return the configured MailProvider singleton (Resend SMTP by default)."""
+    return ResendMailProvider()
 
 
 @lru_cache(maxsize=1)

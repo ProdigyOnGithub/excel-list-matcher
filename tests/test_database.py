@@ -490,6 +490,7 @@ def test_orm_metadata_contains_all_22_tables_and_workspace_methods():
         "media_assets",
         "marketplace_accounts",
         "report_exports",
+        "auth_otp_codes",
     }
     assert expected_tables.issubset(set(Base.metadata.tables.keys()))
 
@@ -520,3 +521,276 @@ def test_orm_metadata_contains_all_22_tables_and_workspace_methods():
     assert WorkspaceModel in added_types
     assert WorkspaceMemberModel in added_types
     assert WorkspaceActivityModel in added_types
+
+
+def test_postgres_auth_otp_lifecycle_cooldown_and_single_use():
+    from workflow.database import AuthOtpModel
+    from workflow.schemas import WorkspaceError
+
+    session = MagicMock()
+    db = _make_fake_db(monkeypatch_session=session)
+    now = datetime.now(timezone.utc)
+
+    # Cooldown rejects too-soon resend
+    recent = AuthOtpModel(
+        id="otp-1",
+        email="user@catazo.com",
+        purpose="login",
+        code_hash="hash-1",
+        attempts=0,
+        max_attempts=5,
+        expires_at=now.replace(year=now.year + 1),
+        consumed_at=None,
+        created_at=now,
+    )
+    q_recent = MagicMock()
+    q_recent.filter.return_value = q_recent
+    q_recent.order_by.return_value = q_recent
+    q_recent.first.return_value = recent
+    session.query.return_value = q_recent
+
+    with pytest.raises(WorkspaceError, match="Please wait"):
+        db.create_auth_otp(
+            email="user@catazo.com",
+            code_hash="hash-2",
+            expires_at=now.replace(year=now.year + 1),
+            cooldown_seconds=60,
+        )
+
+    # Wrong code increments attempts and persists; valid code consumes
+    with pytest.raises(WorkspaceError, match="Incorrect verification code"):
+        db.verify_and_consume_auth_otp(
+            email="user@catazo.com",
+            code="111111",
+            verify_fn=lambda c, h: c == "654321",
+        )
+    assert recent.attempts == 1
+    assert recent.consumed_at is None
+
+    db.verify_and_consume_auth_otp(
+        email="user@catazo.com",
+        code="654321",
+        verify_fn=lambda c, h: c == "654321",
+    )
+    assert recent.consumed_at is not None
+
+
+def test_postgres_team_roles_soft_deactivate_reinvite_and_reviewer_scope():
+    from workflow.database import (
+        MediaAssetModel,
+        ProductModel,
+        WorkspaceMemberModel,
+        WorkspaceModel,
+    )
+    from workflow.schemas import WorkspaceError
+
+    session = MagicMock()
+    db = _make_fake_db(monkeypatch_session=session)
+    now = datetime.now(timezone.utc)
+    ws_id = "11111111-1111-1111-1111-111111111111"
+    ws = WorkspaceModel(id=ws_id, workspace_key="ws-1", name="Studio", owner_email="owner@catazo.com", created_at=now, updated_at=now)
+    owner = UserRecord(id=1, email="owner@catazo.com", full_name="Owner", is_active=True, created_at=now)
+    owner_member = WorkspaceMemberModel(
+        id="22222222-2222-2222-2222-222222222222",
+        workspace_id=ws_id,
+        user_id=1,
+        email="owner@catazo.com",
+        full_name="Owner",
+        role="owner",
+        marketplace_keys=["myntra", "amazon"],
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+
+    # 1. Marketplace Manager without marketplace keys fails validation
+    with pytest.raises(WorkspaceError, match="Select at least one configured marketplace"):
+        db.invite_workspace_member(
+            user=owner,
+            email="mgr@catazo.com",
+            role="marketplace_manager",
+            marketplace_keys=[],
+            workspace_id=ws_id,
+        )
+
+    # 2. Invite Reviewer with pending status & reactivate on login
+    q_resolve = MagicMock()
+    q_resolve.filter.return_value = q_resolve
+    q_resolve.join.return_value = q_resolve
+    q_resolve.first.return_value = (ws, owner_member)
+
+    q_pending = MagicMock()
+    q_pending.filter.return_value = q_pending
+    q_pending.all.return_value = []
+
+    q_existing_member = MagicMock()
+    q_existing_member.filter.return_value = q_existing_member
+    q_existing_member.first.return_value = None
+
+    q_user_lookup = MagicMock()
+    q_user_lookup.filter.return_value = q_user_lookup
+    q_user_lookup.first.return_value = None
+
+    session.query.side_effect = [q_pending, q_resolve, q_existing_member, q_user_lookup]
+
+    def assign_member_id(obj):
+        if hasattr(obj, "id") and obj.id is None:
+            obj.id = "33333333-3333-3333-3333-333333333333"
+        if hasattr(obj, "created_at") and obj.created_at is None:
+            obj.created_at = now
+        if hasattr(obj, "updated_at") and obj.updated_at is None:
+            obj.updated_at = now
+
+    session.refresh.side_effect = assign_member_id
+
+    rev = db.invite_workspace_member(
+        user=owner,
+        email="rev@catazo.com",
+        role="reviewer",
+        marketplace_keys=["myntra"],
+        workspace_id=ws_id,
+    )
+    assert rev["role"] == "reviewer"
+    assert rev["status"] == "pending"
+    assert rev["marketplace_keys"] == ["myntra"]
+
+    # 3. Reviewer cannot create templates (403) and cannot review Amazon assets (403)
+    rev_user = UserRecord(id=2, email="rev@catazo.com", full_name="Rev", is_active=True, created_at=now)
+    rev_member = WorkspaceMemberModel(
+        id="33333333-3333-3333-3333-333333333333",
+        workspace_id=ws_id,
+        user_id=2,
+        email="rev@catazo.com",
+        full_name="Rev",
+        role="reviewer",
+        marketplace_keys=["myntra"],
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+    q_resolve_rev = MagicMock()
+    q_resolve_rev.filter.return_value = q_resolve_rev
+    q_resolve_rev.join.return_value = q_resolve_rev
+    q_resolve_rev.first.return_value = (ws, rev_member)
+
+    session.query.side_effect = [q_pending, q_resolve_rev]
+    with pytest.raises(WorkspaceError, match="does not have permission"):
+        db.save_workspace_template(
+            user=rev_user,
+            name="Blocked",
+            marketplace="myntra",
+            category="Tops",
+            sheet_name="Sheet1",
+            header_row=1,
+            file_name="tpl.xlsx",
+            file_data=b"abc",
+            workspace_id=ws_id,
+        )
+
+    asset_id = "44444444-4444-4444-4444-444444444444"
+    prod_id = "55555555-5555-5555-5555-555555555555"
+    amz_asset = MediaAssetModel(id=asset_id, workspace_id=ws_id, product_id=prod_id, sku="AMZ-1", role="main", source="upload", status="pending_review", image_data=b"img")
+    amz_prod = ProductModel(id=prod_id, workspace_id=ws_id, sku="AMZ-1", style_group_id="AMZ-1", title="Shoe", marketplace_primary="amazon")
+
+    q_assets = MagicMock()
+    q_assets.filter.return_value = q_assets
+    q_assets.all.return_value = [amz_asset]
+    q_prods = MagicMock()
+    q_prods.filter.return_value = q_prods
+    q_prods.all.return_value = [amz_prod]
+
+    session.query.side_effect = [q_pending, q_resolve_rev, q_assets, q_prods]
+    with pytest.raises(WorkspaceError, match="marketplace 'amazon'"):
+        db.review_media_assets(
+            user=rev_user,
+            asset_ids=[asset_id],
+            review_status="approved",
+            workspace_id=ws_id,
+        )
+
+    # 4. Active member soft-deactivates to suspended and can be re-invited cleanly
+    q_active_target = MagicMock()
+    q_active_target.filter.return_value = q_active_target
+    q_active_target.first.return_value = rev_member
+    session.query.side_effect = [q_pending, q_resolve, q_active_target]
+    deact = db.remove_workspace_member(user=owner, member_id=rev_member.id, workspace_id=ws_id)
+    assert deact["status"] == "suspended"
+    assert rev_member.status == "suspended"
+
+    session.query.side_effect = [q_pending, q_resolve, q_active_target, q_user_lookup]
+    reinvited = db.invite_workspace_member(
+        user=owner,
+        email="rev@catazo.com",
+        role="marketplace_manager",
+        marketplace_keys=["amazon"],
+        workspace_id=ws_id,
+    )
+    assert reinvited["role"] == "marketplace_manager"
+    assert reinvited["status"] == "pending"
+    assert reinvited["marketplace_keys"] == ["amazon"]
+
+
+def test_lookup_media_targets_returns_source_image_url():
+    from workflow.database import ProductModel, WorkspaceMemberModel, WorkspaceModel
+
+    session = MagicMock()
+    db = _make_fake_db(monkeypatch_session=session)
+    now = datetime.now(timezone.utc)
+    ws_id = "11111111-1111-1111-1111-111111111111"
+    ws = WorkspaceModel(id=ws_id, workspace_key="ws-1", name="Studio", owner_email="owner@catazo.com", created_at=now, updated_at=now)
+    owner = UserRecord(id=1, email="owner@catazo.com", full_name="Owner", is_active=True, created_at=now)
+    member = WorkspaceMemberModel(
+        id="22222222-2222-2222-2222-222222222222",
+        workspace_id=ws_id,
+        user_id=1,
+        email="owner@catazo.com",
+        full_name="Owner",
+        role="owner",
+        marketplace_keys=["myntra"],
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+    prod_primary = ProductModel(
+        id="55555555-5555-5555-5555-555555555555",
+        workspace_id=ws_id,
+        sku="SKU-PRIMARY",
+        style_group_id="SKU-PRIMARY",
+        title="Green Shoe",
+        category="Footwear",
+        marketplace_primary="myntra",
+        primary_image_url="https://cdn.example.com/primary.jpg",
+        attributes={"catalog_name": "Drop 1", "image_urls": ["https://cdn.example.com/fallback.jpg"]},
+    )
+    prod_fallback = ProductModel(
+        id="66666666-6666-6666-6666-666666666666",
+        workspace_id=ws_id,
+        sku="SKU-FALLBACK",
+        style_group_id="SKU-FALLBACK",
+        title="Blue Shoe",
+        category="Footwear",
+        marketplace_primary="myntra",
+        primary_image_url="",
+        attributes={"catalog_name": "Drop 1", "image_urls": ["https://cdn.example.com/fallback2.jpg"]},
+    )
+
+    q_pending = MagicMock()
+    q_pending.filter.return_value = q_pending
+    q_pending.all.return_value = []
+
+    q_resolve = MagicMock()
+    q_resolve.filter.return_value = q_resolve
+    q_resolve.join.return_value = q_resolve
+    q_resolve.first.return_value = (ws, member)
+
+    q_products = MagicMock()
+    q_products.filter.return_value = q_products
+    q_products.order_by.return_value = q_products
+    q_products.limit.return_value = q_products
+    q_products.all.return_value = [prod_primary, prod_fallback]
+
+    session.query.side_effect = [q_pending, q_resolve, q_products]
+    matches = db.lookup_media_targets(user=owner, query="SKU", workspace_id=ws_id)
+
+    assert matches[0]["source_image_url"] == "https://cdn.example.com/primary.jpg"
+    assert matches[1]["source_image_url"] == "https://cdn.example.com/fallback2.jpg"

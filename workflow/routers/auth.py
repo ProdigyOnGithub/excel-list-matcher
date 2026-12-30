@@ -1,22 +1,30 @@
 """Authentication, multi-workspace membership, team access, activity, and billing overview routes."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import secrets
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 
-from config import config
+from config import config, get_config
 from workflow.database import DatabaseInterface
+from workflow.mail import MailProvider
 from workflow.routers.dependencies import (
     AUTH_COOKIE_NAME,
     create_access_token,
     get_current_user,
     get_db_service,
+    get_email_sender,
     get_optional_workspace_id,
     raise_workspace_http_error,
 )
 from workflow.routers.schemas import (
     LoginRequest,
+    OtpRequestPayload,
+    OtpRequestResponse,
+    OtpVerifyPayload,
     RegisterRequest,
     TokenResponse,
     UserResponse,
@@ -46,6 +54,126 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         samesite="lax",
         path="/",
     )
+
+
+def _otp_hmac_key() -> bytes:
+    secret = (get_config(env_file=None).jwt_secret or config.jwt_secret or "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="JWT_SECRET is not configured",
+        )
+    return secret.encode("utf-8")
+
+
+def _hash_otp_code(email: str, purpose: str, code: str) -> str:
+    payload = f"{email.strip().lower()}:{purpose}:{code.strip()}".encode("utf-8")
+    return hmac.new(_otp_hmac_key(), payload, hashlib.sha256).hexdigest()
+
+
+@auth_routes.post(
+    "/otp/request",
+    response_model=OtpRequestResponse,
+    summary="Generate a 6-digit verification code and send it to the user's email",
+)
+def request_email_otp(
+    payload: OtpRequestPayload,
+    db: DatabaseInterface = Depends(get_db_service),
+    mailer: MailProvider = Depends(get_email_sender),
+) -> OtpRequestResponse:
+    clean_email = str(payload.email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enter a valid work email address.",
+        )
+
+    cfg = get_config(env_file=None)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = _hash_otp_code(clean_email, "login", code)
+    expire_minutes = max(1, int(cfg.otp_expire_minutes or 10))
+    cooldown_seconds = max(0, int(cfg.otp_resend_cooldown_seconds or 60))
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=expire_minutes)
+
+    def _clear_unissued_otp() -> None:
+        try:
+            db.verify_and_consume_auth_otp(
+                email=clean_email,
+                code=code,
+                verify_fn=lambda a, b: a == code,
+                purpose="login",
+            )
+        except Exception:
+            pass
+
+    try:
+        db.create_auth_otp(
+            email=clean_email,
+            code_hash=code_hash,
+            expires_at=expires_at,
+            max_attempts=max(1, int(cfg.otp_max_attempts or 5)),
+            cooldown_seconds=cooldown_seconds,
+            purpose="login",
+        )
+        delivery = mailer.send_otp(
+            to_email=clean_email, code=code, expire_minutes=expire_minutes
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+    except RuntimeError as exc:
+        _clear_unissued_otp()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        _clear_unissued_otp()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to send verification email: {exc}",
+        ) from exc
+
+    return OtpRequestResponse(
+        ok=True,
+        email=clean_email,
+        expires_in_seconds=expire_minutes * 60,
+        cooldown_seconds=cooldown_seconds,
+        delivery=delivery,
+    )
+
+
+@auth_routes.post(
+    "/otp/verify",
+    response_model=TokenResponse,
+    summary="Verify email OTP and issue an authenticated JWT session",
+)
+def verify_email_otp(
+    payload: OtpVerifyPayload,
+    response: Response,
+    db: DatabaseInterface = Depends(get_db_service),
+) -> TokenResponse:
+    clean_email = str(payload.email or "").strip().lower()
+    clean_code = str(payload.code or "").strip()
+
+    def _verifier(submitted_code: str, expected_hash: str) -> bool:
+        candidate = _hash_otp_code(clean_email, "login", submitted_code)
+        return hmac.compare_digest(candidate, expected_hash)
+
+    try:
+        db.verify_and_consume_auth_otp(
+            email=clean_email,
+            code=clean_code,
+            verify_fn=_verifier,
+            purpose="login",
+        )
+        user = db.get_or_create_email_user(
+            email=clean_email, full_name=payload.full_name
+        )
+    except WorkspaceError as exc:
+        raise_workspace_http_error(exc)
+
+    token = create_access_token(subject=str(user.id), extra_claims={"email": user.email})
+    _set_auth_cookie(response, token)
+    return TokenResponse(access_token=token, user=_to_user_response(user))
 
 
 @auth_routes.post(
@@ -198,12 +326,15 @@ def list_team(
 
 @account_routes.post("/team", status_code=status.HTTP_201_CREATED, summary="Invite or add a teammate")
 def invite_team_member(
+    request: Request,
     payload: Dict[str, Any] = Body(...),
     user: UserRecord = Depends(get_current_user),
     workspace_id: Optional[str] = Depends(get_optional_workspace_id),
     db: DatabaseInterface = Depends(get_db_service),
+    mailer: MailProvider = Depends(get_email_sender),
 ):
     try:
+        ctx = db.get_workspace_context(user, workspace_id=workspace_id)
         member = db.invite_workspace_member(
             user=user,
             email=str(payload.get("email") or ""),
@@ -212,7 +343,14 @@ def invite_team_member(
             marketplace_keys=list(payload.get("marketplace_keys") or []),
             workspace_id=workspace_id,
         )
-        return {"member": member}
+        login_url = str(request.base_url).rstrip("/") + "/login"
+        email_sent = mailer.send_invite(
+            to_email=member["email"],
+            workspace_name=ctx["workspace"]["name"],
+            inviter_email=user.email,
+            login_url=login_url,
+        )
+        return {"member": member, "email_sent": email_sent, "invite_url": login_url}
     except WorkspaceError as exc:
         raise_workspace_http_error(exc)
 
@@ -258,15 +396,27 @@ def remove_team_member(
 def get_workspace_activity(
     limit: int = Query(80, ge=1, le=300),
     action: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    date_from: Optional[str] = Query(default=None, alias="from"),
+    date_to: Optional[str] = Query(default=None, alias="to"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
     user: UserRecord = Depends(get_current_user),
     workspace_id: Optional[str] = Depends(get_optional_workspace_id),
     db: DatabaseInterface = Depends(get_db_service),
 ):
     try:
-        events = db.list_workspace_activity(
-            user, limit=limit, action_filter=action, workspace_id=workspace_id
+        return db.list_workspace_activity(
+            user=user,
+            limit=limit,
+            action_filter=action,
+            q=q,
+            date_from=date_from,
+            date_to=date_to,
+            page=page,
+            page_size=page_size,
+            workspace_id=workspace_id,
         )
-        return {"activity": events, "events": events}
     except WorkspaceError as exc:
         raise_workspace_http_error(exc)
 

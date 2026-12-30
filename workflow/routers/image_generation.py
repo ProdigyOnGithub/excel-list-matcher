@@ -302,6 +302,7 @@ def approve_and_publish_sku_images(
 def list_or_summarize_media(
     summary: Optional[str] = Query(default=None),
     product_id: Optional[str] = Query(default=None),
+    run_id: Optional[str] = Query(default=None),
     unassigned: Optional[str] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     date_from: Optional[str] = Query(default=None),
@@ -319,6 +320,7 @@ def list_or_summarize_media(
         assets = db.list_media_assets(
             user=user,
             product_id=product_id,
+            run_id=run_id,
             unassigned=(unassigned == "1"),
             status_filter=status_filter,
             limit=limit,

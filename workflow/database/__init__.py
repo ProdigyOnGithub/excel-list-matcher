@@ -2,6 +2,7 @@
 
 from workflow.database.interface import DatabaseInterface
 from workflow.database.orm_models import (
+    AuthOtpModel,
     Base,
     CatalogRunModel,
     CatalogVersionModel,
@@ -33,6 +34,7 @@ __all__ = [
     "PostgresDatabase",
     "Base",
     "UserModel",
+    "AuthOtpModel",
     "TemplateModel",
     "MappingProfileModel",
     "RawFileModel",

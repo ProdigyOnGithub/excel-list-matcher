@@ -51,6 +51,23 @@ class Config:
     imgbb_api_key: str = ""
     imgbb_timeout: int = 30
 
+    # --- Email Delivery (Resend SMTP & Generic SMTP) & OTP Authentication ---
+    resend_api_key: str = ""
+    resend_smtp_host: str = "smtp.resend.com"
+    resend_smtp_port: int = 587
+    resend_smtp_user: str = "resend"
+    resend_from_email: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    smtp_from_email: str = ""
+    smtp_from_name: str = "Catazo"
+    otp_expire_minutes: int = 10
+    otp_max_attempts: int = 5
+    otp_resend_cooldown_seconds: int = 60
+
     @classmethod
     def from_env(
         cls,
@@ -77,6 +94,12 @@ class Config:
                     f"Environment variable {key} must be an integer, got '{raw}'."
                 ) from exc
 
+        def _env_bool(key: str, default: bool) -> bool:
+            raw = _env(key).lower()
+            if not raw:
+                return default
+            return raw in ("1", "true", "yes", "on")
+
         return cls(
             app_env=_env("APP_ENV", "development"),
             upload_dir=Path(_env("UPLOAD_DIR", str(BASE_DIR / "uploads"))),
@@ -96,6 +119,21 @@ class Config:
             nano_banana_model=_env("NANO_BANANA_MODEL", "gemini-nano-banana-2.1"),
             imgbb_api_key=_env("IMGBB_API_KEY"),
             imgbb_timeout=_env_int("IMGBB_TIMEOUT", 30),
+            resend_api_key=_env("RESEND_API_KEY"),
+            resend_smtp_host=_env("RESEND_SMTP_HOST", "smtp.resend.com"),
+            resend_smtp_port=_env_int("RESEND_SMTP_PORT", 587),
+            resend_smtp_user=_env("RESEND_SMTP_USER", "resend"),
+            resend_from_email=_env("RESEND_FROM_EMAIL"),
+            smtp_host=_env("SMTP_HOST"),
+            smtp_port=_env_int("SMTP_PORT", 587),
+            smtp_user=_env("SMTP_USER"),
+            smtp_password=_env("SMTP_PASSWORD"),
+            smtp_use_tls=_env_bool("SMTP_USE_TLS", True),
+            smtp_from_email=_env("SMTP_FROM_EMAIL") or _env("SMTP_USER"),
+            smtp_from_name=_env("SMTP_FROM_NAME", "Catazo"),
+            otp_expire_minutes=_env_int("OTP_EXPIRE_MINUTES", 10),
+            otp_max_attempts=_env_int("OTP_MAX_ATTEMPTS", 5),
+            otp_resend_cooldown_seconds=_env_int("OTP_RESEND_COOLDOWN_SECONDS", 60),
         )
 
     @property
@@ -144,6 +182,18 @@ class Config:
             "nano_banana_model": self.nano_banana_model,
             "imgbb_api_key": _MASK if self.imgbb_api_key else "",
             "imgbb_timeout": self.imgbb_timeout,
+            "resend_api_key": _MASK if self.resend_api_key else "",
+            "resend_smtp_host": self.resend_smtp_host,
+            "resend_smtp_port": self.resend_smtp_port,
+            "resend_smtp_user": self.resend_smtp_user,
+            "resend_from_email": self.resend_from_email,
+            "smtp_host": self.smtp_host,
+            "smtp_port": self.smtp_port,
+            "smtp_user": self.smtp_user,
+            "smtp_password": _MASK if self.smtp_password else "",
+            "smtp_use_tls": self.smtp_use_tls,
+            "smtp_from_email": self.smtp_from_email,
+            "otp_expire_minutes": self.otp_expire_minutes,
         }
 
     def __repr__(self) -> str:

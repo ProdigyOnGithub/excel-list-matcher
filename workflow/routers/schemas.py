@@ -31,6 +31,24 @@ class TokenResponse(BaseModel):
     user: UserResponse
 
 
+class OtpRequestPayload(BaseModel):
+    email: str = Field(..., min_length=3)
+
+
+class OtpRequestResponse(BaseModel):
+    ok: bool = True
+    email: str
+    expires_in_seconds: int
+    cooldown_seconds: int
+    delivery: str
+
+
+class OtpVerifyPayload(BaseModel):
+    email: str = Field(..., min_length=3)
+    code: str = Field(..., min_length=4, max_length=12)
+    full_name: Optional[str] = None
+
+
 # --- Templates, Raw Files & Mappings ---
 class TemplateResponse(BaseModel):
     id: int

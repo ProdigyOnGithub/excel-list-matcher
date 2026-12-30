@@ -436,7 +436,16 @@ class ProcessedFileLineageRecord:
 
 
 WORKSPACE_MARKETPLACE_KEYS = ("myntra", "amazon", "flipkart", "ajio", "nykaa", "custom")
-WORKSPACE_TEAM_ROLES = ("owner", "admin", "editor", "viewer")
+WORKSPACE_TEAM_ROLES = (
+    "owner",
+    "admin",
+    "marketplace_manager",
+    "reviewer",
+    "editor",
+    "viewer",
+)
+WORKSPACE_MANAGER_ROLES = ("owner", "admin", "marketplace_manager", "editor")
+WORKSPACE_REVIEW_ROLES = ("owner", "admin", "marketplace_manager", "reviewer", "editor")
 ALLOWED_CATALOG_STATUSES = (
     "queued",
     "validating",
