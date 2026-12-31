@@ -35,7 +35,7 @@ async def lifespan(_: FastAPI):
 
 def create_app(frontend_dir: Path = FRONTEND_PUBLIC_DIR) -> FastAPI:
     """Create and configure the FastAPI application with all API routers and static UI."""
-    application = FastAPI(title="Excel Matcher API", lifespan=lifespan)
+    application = FastAPI(title="Catazo API", lifespan=lifespan)
 
     @application.exception_handler(WorkspaceError)
     def workspace_error_handler(_: Request, exc: WorkspaceError):

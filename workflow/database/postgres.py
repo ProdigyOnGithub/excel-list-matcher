@@ -1638,14 +1638,27 @@ class PostgresDatabase(DatabaseInterface):
             "marketplace": row.marketplace,
             "marketplace_key": row.marketplace,
             "title": row.title or row.file_name,
+            "catalog_name": row.title or row.file_name,
             "file_name": row.file_name,
             "mime_type": row.mime_type,
             "file_size": row.file_size,
+            "file_bytes": row.file_size,
             "metadata": meta,
             "created_by": row.created_by,
             "created_at": self._iso(row.created_at),
             "expires_at": self._iso(expires_dt),
         }
+
+    @staticmethod
+    def _connection_status_label(raw_status: Optional[str]) -> str:
+        s = str(raw_status or "").strip().lower()
+        if s == "connected":
+            return "Connected"
+        if s in ("", "pending_authorization", "not_connected", "setup_required"):
+            return "Not connected"
+        if "error" in s or "fail" in s:
+            return "Connection error"
+        return s.replace("_", " ").title()
 
     def _to_ws_account_dict(self, row: MarketplaceAccountModel) -> Dict[str, Any]:
         meta = dict(row.metadata_json or {})
@@ -1658,6 +1671,7 @@ class PostgresDatabase(DatabaseInterface):
             "seller_id": row.seller_id,
             "seller_identifier": row.seller_id,
             "status": row.status,
+            "connection_status": self._connection_status_label(row.status),
             "metadata": meta,
             "created_at": self._iso(row.created_at),
             "updated_at": self._iso(row.updated_at),
@@ -3362,6 +3376,73 @@ class PostgresDatabase(DatabaseInterface):
                     }
                 )
             return matches
+
+    def resolve_media_pull_target(
+        self,
+        user: UserRecord,
+        product_id: Optional[str] = None,
+        variant_id: Optional[str] = None,
+        marketplace_key: Optional[str] = None,
+        explicit_url: str = "",
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._session_scope() as db:
+            ws, member = self._resolve_workspace_member(db, user, workspace_id)
+            self._require_role(member, WORKSPACE_MANAGER_ROLES)
+
+            resolved_pid = self._valid_uuid(product_id) or self._valid_uuid(variant_id)
+            prod = None
+            if resolved_pid:
+                prod = (
+                    db.query(ProductModel)
+                    .filter(
+                        ProductModel.id == resolved_pid,
+                        ProductModel.workspace_id == ws.id,
+                    )
+                    .first()
+                )
+                if not prod:
+                    raise WorkspaceError(404, "Target product SKU not found.")
+                self._require_marketplace_access(
+                    member, marketplace_key or prod.marketplace_primary
+                )
+            elif marketplace_key:
+                self._require_marketplace_access(
+                    member, str(marketplace_key).strip().lower()
+                )
+
+            source_url = str(explicit_url or "").strip()
+            if not source_url and prod is not None:
+                attrs = dict(prod.attributes or {})
+                img_urls = attrs.get("image_urls")
+                fallback_img = (
+                    str(img_urls[0]).strip()
+                    if isinstance(img_urls, list) and img_urls and img_urls[0]
+                    else ""
+                )
+                source_url = (prod.primary_image_url or "").strip() or fallback_img
+
+            if not source_url:
+                raise WorkspaceError(400, "Image URL is required.")
+
+            existing_query = db.query(MediaAssetModel).filter(
+                MediaAssetModel.workspace_id == ws.id,
+                MediaAssetModel.source_url == source_url,
+                MediaAssetModel.source.in_(("url_pull", "upload")),
+            )
+            if prod is not None:
+                existing_query = existing_query.filter(
+                    MediaAssetModel.product_id == prod.id
+                )
+            existing = existing_query.order_by(MediaAssetModel.created_at.desc()).first()
+
+            return {
+                "product_id": str(prod.id) if prod else None,
+                "variant_id": str(prod.id) if prod else None,
+                "sku": prod.sku if prod else "",
+                "source_url": source_url,
+                "existing_asset": self._to_media_dict(existing) if existing else None,
+            }
 
     def create_media_asset(
         self,

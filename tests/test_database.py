@@ -794,3 +794,132 @@ def test_lookup_media_targets_returns_source_image_url():
 
     assert matches[0]["source_image_url"] == "https://cdn.example.com/primary.jpg"
     assert matches[1]["source_image_url"] == "https://cdn.example.com/fallback2.jpg"
+
+
+def test_serializers_and_resolve_media_pull_target():
+    from workflow.database import ProductModel, WorkspaceMemberModel, WorkspaceModel
+    from workflow.database.orm_models import (
+        MarketplaceAccountModel,
+        MediaAssetModel,
+        ReportExportModel,
+    )
+
+    session = MagicMock()
+    db = _make_fake_db(monkeypatch_session=session)
+    now = datetime.now(timezone.utc)
+    ws_id = "11111111-1111-1111-1111-111111111111"
+    owner = UserRecord(id=1, email="owner@catazo.com", full_name="Owner", is_active=True, created_at=now)
+
+    # Serializer checks for seller account connection_status and report file_bytes/catalog_name
+    acct_pending = MarketplaceAccountModel(
+        id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        workspace_id=ws_id,
+        marketplace="myntra",
+        account_name="Myntra Store",
+        seller_id="SEL-1",
+        status="pending_authorization",
+        metadata_json={},
+        created_at=now,
+        updated_at=now,
+    )
+    acct_connected = MarketplaceAccountModel(
+        id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        workspace_id=ws_id,
+        marketplace="amazon",
+        account_name="Amazon IN",
+        seller_id="AMZ-1",
+        status="connected",
+        metadata_json={},
+        created_at=now,
+        updated_at=now,
+    )
+    assert db._to_ws_account_dict(acct_pending)["connection_status"] == "Not connected"
+    assert db._to_ws_account_dict(acct_connected)["connection_status"] == "Connected"
+
+    report = ReportExportModel(
+        id="cccccccc-cccc-cccc-cccc-cccccccccccc",
+        workspace_id=ws_id,
+        kind="export_zip",
+        marketplace="myntra",
+        title="Winter Export",
+        file_name="winter.zip",
+        mime_type="application/zip",
+        file_size=4096,
+        file_data=b"zip",
+        metadata_json={},
+        created_at=now,
+    )
+    rep_dict = db._to_report_dict(report)
+    assert rep_dict["file_bytes"] == 4096
+    assert rep_dict["file_size"] == 4096
+    assert rep_dict["catalog_name"] == "Winter Export"
+
+    # resolve_media_pull_target resolves primary_image_url and returns existing pulled asset
+    ws = WorkspaceModel(id=ws_id, workspace_key="ws-pull", name="Pull WS", owner_email=owner.email)
+    member = WorkspaceMemberModel(
+        id="22222222-2222-2222-2222-222222222222",
+        workspace_id=ws_id,
+        user_id=1,
+        email=owner.email,
+        full_name="Owner",
+        role="owner",
+        marketplace_keys=["myntra"],
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+    prod = ProductModel(
+        id="55555555-5555-5555-5555-555555555555",
+        workspace_id=ws_id,
+        sku="SKU-PULL",
+        style_group_id="SKU-PULL",
+        title="Mint Shoe",
+        category="Footwear",
+        marketplace_primary="myntra",
+        primary_image_url="https://cdn.example.com/mint.jpg",
+        attributes={},
+    )
+    existing_asset = MediaAssetModel(
+        id="99999999-9999-9999-9999-999999999999",
+        workspace_id=ws_id,
+        product_id=prod.id,
+        sku="SKU-PULL",
+        role="main",
+        source="url_pull",
+        source_url="https://cdn.example.com/mint.jpg",
+        mime_type="image/jpeg",
+        bytes_size=123,
+        status="approved",
+        image_data=b"img",
+        created_at=now,
+    )
+
+    q_pending = MagicMock()
+    q_pending.filter.return_value = q_pending
+    q_pending.all.return_value = []
+
+    q_resolve = MagicMock()
+    q_resolve.filter.return_value = q_resolve
+    q_resolve.join.return_value = q_resolve
+    q_resolve.first.return_value = (ws, member)
+
+    q_prod = MagicMock()
+    q_prod.filter.return_value = q_prod
+    q_prod.first.return_value = prod
+
+    q_existing = MagicMock()
+    q_existing.filter.return_value = q_existing
+    q_existing.order_by.return_value = q_existing
+    q_existing.first.return_value = existing_asset
+
+    session.query.side_effect = [q_pending, q_resolve, q_prod, q_existing]
+    result = db.resolve_media_pull_target(
+        user=owner,
+        product_id=prod.id,
+        variant_id=prod.id,
+        marketplace_key="myntra",
+        workspace_id=ws_id,
+    )
+    assert result["sku"] == "SKU-PULL"
+    assert result["source_url"] == "https://cdn.example.com/mint.jpg"
+    assert result["existing_asset"]["id"] == existing_asset.id

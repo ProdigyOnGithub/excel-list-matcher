@@ -3,7 +3,6 @@
 import io
 import json
 from pathlib import Path
-import shutil
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -23,6 +22,8 @@ from workflow.routers.dependencies import (
     get_optional_workspace_id,
     get_template_parser,
     raise_workspace_http_error,
+    read_file_obj_with_limit,
+    read_upload_with_limit,
 )
 from workflow.routers.schemas import (
     GeneratedSKUImageResponse,
@@ -131,12 +132,13 @@ def upload_template(
     db: DatabaseInterface = Depends(get_db_service),
     parser: TemplateParser = Depends(get_template_parser),
 ) -> TemplateResponse:
+    raw_bytes = read_file_obj_with_limit(
+        template_file.file, config.max_template_upload_mb, "Template file"
+    )
     safe_name, dest_path = _unique_path(
         config.upload_dir / "templates", user.id, template_file.filename or "template.xlsx"
     )
-
-    with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(template_file.file, buffer)
+    dest_path.write_bytes(raw_bytes)
 
     file_hash, file_size = file_digest_and_size(dest_path)
 
@@ -223,11 +225,13 @@ def suggest_mapping(
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
 
+    raw_bytes = read_file_obj_with_limit(
+        raw_file.file, config.max_source_upload_mb, "Raw file"
+    )
     safe_name, upload_path = _unique_path(
         config.upload_dir, user.id, raw_file.filename or "sample_raw.xlsx"
     )
-    with open(upload_path, "wb") as buffer:
-        shutil.copyfileobj(raw_file.file, buffer)
+    upload_path.write_bytes(raw_bytes)
 
     file_hash, file_size = file_digest_and_size(upload_path)
     try:
@@ -387,11 +391,13 @@ def process_excel(
     if tpl is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
 
+    raw_bytes = read_file_obj_with_limit(
+        raw_file.file, config.max_source_upload_mb, "Raw file"
+    )
     safe_name, upload_path = _unique_path(
         config.upload_dir, user.id, raw_file.filename or "raw.xlsx"
     )
-    with open(upload_path, "wb") as buffer:
-        shutil.copyfileobj(raw_file.file, buffer)
+    upload_path.write_bytes(raw_bytes)
 
     raw_hash, raw_size = file_digest_and_size(upload_path)
     try:
@@ -644,12 +650,9 @@ async def upload_ws_template(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Template file is required."
         )
-    data = await upload.read()
-    if len(data) > 20 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Template file exceeds 20 MB limit.",
-        )
+    data = await read_upload_with_limit(
+        upload, config.max_template_upload_mb, "Template file"
+    )
 
     detected_sheet, detected_header, detected_cols = _inspect_uploaded_template(
         data, upload.filename or "template.xlsx", sheet_name, header_row, parser
@@ -803,7 +806,23 @@ async def create_ws_run(
     db: DatabaseInterface = Depends(get_db_service),
 ):
     up = source_file or file
-    file_bytes = await up.read() if up else None
+    normalized_input_type = (input_type or "raw_catalog").strip().lower()
+    run_max_mb = (
+        config.max_ready_catalog_upload_mb
+        if normalized_input_type == "marketplace_ready"
+        else config.max_source_upload_mb
+    )
+    file_bytes = (
+        await read_upload_with_limit(
+            up,
+            run_max_mb,
+            "Marketplace-ready workbook"
+            if normalized_input_type == "marketplace_ready"
+            else "Source file",
+        )
+        if up
+        else None
+    )
     fname = (up.filename if up and up.filename else source_filename) or ""
 
     mp_list = _json_or_default(marketplace_keys, [])
@@ -917,7 +936,9 @@ async def create_catalog_version_endpoint(
     workspace_id: Optional[str] = Depends(get_optional_workspace_id),
     db: DatabaseInterface = Depends(get_db_service),
 ):
-    data = await file.read()
+    data = await read_upload_with_limit(
+        file, config.max_source_upload_mb, "Catalog version file"
+    )
     summary = {"version_note": version_note or "", "source_rows": source_rows or 0}
     try:
         ver = db.create_catalog_version(
@@ -1010,7 +1031,9 @@ async def create_ws_report(
     workspace_id: Optional[str] = Depends(get_optional_workspace_id),
     db: DatabaseInterface = Depends(get_db_service),
 ):
-    data = await file.read()
+    data = await read_upload_with_limit(
+        file, config.max_source_upload_mb, "Catalog version file"
+    )
     try:
         report = db.create_report_export(
             user=user,

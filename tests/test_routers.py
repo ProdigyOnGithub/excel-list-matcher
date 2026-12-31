@@ -708,7 +708,7 @@ class InMemoryDatabase(DatabaseInterface):
         ws, _ = self._ws_ctx(user, workspace_id)
         for item in rows:
             pid = str(uuid.uuid4())
-            self.ws_products[pid] = {"id": pid, "workspace_id": ws["id"], "sku": item["sku"], "title": item.get("title") or item["sku"], "source_run_id": run_id, "marketplace_key": "myntra", "template_id": template_ids[0] if template_ids else None}
+            self.ws_products[pid] = {"id": pid, "workspace_id": ws["id"], "sku": item["sku"], "title": item.get("title") or item["sku"], "primary_image_url": item.get("primary_image_url") or "", "attributes": {"image_urls": item.get("image_urls") or []}, "source_run_id": run_id, "marketplace_key": "myntra", "template_id": template_ids[0] if template_ids else None}
         return {"imported_rows": len(rows)}
 
     def list_report_exports(self, user: UserRecord, limit: int = 50, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -718,7 +718,8 @@ class InMemoryDatabase(DatabaseInterface):
     def create_report_export(self, user: UserRecord, file_name: str, file_data: bytes, mime_type: str = "application/zip", kind: str = "export_zip", marketplace: str = "", title: str = "", run_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
         ws, _ = self._ws_ctx(user, workspace_id)
         rid = str(uuid.uuid4())
-        rec = {"id": rid, "workspace_id": ws["id"], "file_name": file_name, "file_size": len(file_data), "file_data": file_data, "mime_type": mime_type, "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()}
+        resolved_title = title or file_name
+        rec = {"id": rid, "workspace_id": ws["id"], "title": resolved_title, "catalog_name": resolved_title, "file_name": file_name, "file_size": len(file_data), "file_bytes": len(file_data), "file_data": file_data, "mime_type": mime_type, "expires_at": (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()}
         self.ws_reports[rid] = rec
         return {k: v for k, v in rec.items() if k != "file_data"}
 
@@ -743,12 +744,31 @@ class InMemoryDatabase(DatabaseInterface):
 
     def lookup_media_targets(self, user: UserRecord, query: str, marketplace_key: Optional[str] = None, run_id: Optional[str] = None, workspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         ws, _ = self._ws_ctx(user, workspace_id)
-        return [{"product_id": p["id"], "variant_id": p["id"], "sku": p["sku"], "title": p["title"], "marketplace_key": p.get("marketplace_key", "myntra"), "source_run_id": p.get("source_run_id"), "run_id": p.get("source_run_id"), "template_id": p.get("template_id")} for p in self.ws_products.values() if p["workspace_id"] == ws["id"] and query.lower() in p["sku"].lower()]
+        return [{"product_id": p["id"], "variant_id": p["id"], "sku": p["sku"], "title": p["title"], "marketplace_key": p.get("marketplace_key", "myntra"), "source_run_id": p.get("source_run_id"), "run_id": p.get("source_run_id"), "template_id": p.get("template_id"), "source_image_url": p.get("primary_image_url", "")} for p in self.ws_products.values() if p["workspace_id"] == ws["id"] and query.lower() in p["sku"].lower()]
+
+    def resolve_media_pull_target(self, user: UserRecord, product_id: Optional[str] = None, variant_id: Optional[str] = None, marketplace_key: Optional[str] = None, explicit_url: str = "", workspace_id: Optional[str] = None) -> Dict[str, Any]:
+        ws, _ = self._ws_ctx(user, workspace_id)
+        pid = product_id or variant_id
+        prod = self.ws_products.get(pid) if pid else None
+        if pid and (prod is None or prod["workspace_id"] != ws["id"]):
+            raise WorkspaceError(404, "Target product SKU not found.")
+        source_url = str(explicit_url or "").strip()
+        if not source_url and prod is not None:
+            imgs = (prod.get("attributes") or {}).get("image_urls") or []
+            source_url = (prod.get("primary_image_url") or "").strip() or (str(imgs[0]).strip() if imgs else "")
+        if not source_url:
+            raise WorkspaceError(400, "Image URL is required.")
+        existing = None
+        for asset in self.ws_media.values():
+            if asset["workspace_id"] == ws["id"] and asset.get("source_url") == source_url and asset.get("source") in ("url_pull", "upload") and (prod is None or asset.get("product_id") == prod["id"]):
+                existing = {k: v for k, v in asset.items() if k != "image_data"}
+                break
+        return {"product_id": prod["id"] if prod else None, "variant_id": prod["id"] if prod else None, "sku": prod["sku"] if prod else "", "source_url": source_url, "existing_asset": existing}
 
     def create_media_asset(self, user: UserRecord, file_name: str, mime_type: str, image_data: bytes, sku: str = "", product_id: Optional[str] = None, variant_id: Optional[str] = None, role: str = "main", source: str = "upload", source_url: str = "", status: str = "pending_review", workspace_id: Optional[str] = None) -> Dict[str, Any]:
         ws, _ = self._ws_ctx(user, workspace_id)
         aid = str(uuid.uuid4())
-        rec = {"id": aid, "workspace_id": ws["id"], "product_id": product_id or variant_id, "variant_id": product_id or variant_id, "sku": sku, "role": role, "view_key": role, "source": source, "asset_type": "ai_generated" if source == "ai_generated" else "original", "asset_url": f"/api/media/files/{aid}", "review_status": status, "status": status, "mime_type": mime_type, "image_data": image_data}
+        rec = {"id": aid, "workspace_id": ws["id"], "product_id": product_id or variant_id, "variant_id": product_id or variant_id, "sku": sku, "role": role, "view_key": role, "source": source, "source_url": source_url, "asset_type": "ai_generated" if source == "ai_generated" else "original", "asset_url": f"/api/media/files/{aid}", "review_status": status, "status": status, "mime_type": mime_type, "image_data": image_data}
         self.ws_media[aid] = rec
         return {k: v for k, v in rec.items() if k != "image_data"}
 
@@ -779,7 +799,8 @@ class InMemoryDatabase(DatabaseInterface):
     def save_workspace_marketplace_account(self, user: UserRecord, marketplace: str, account_name: str, seller_id: str = "", credentials: Optional[Dict[str, Any]] = None, metadata: Optional[Dict[str, Any]] = None, workspace_id: Optional[str] = None) -> Dict[str, Any]:
         ws, _ = self._ws_ctx(user, workspace_id)
         aid = str(uuid.uuid4())
-        rec = {"id": aid, "workspace_id": ws["id"], "marketplace": marketplace, "marketplace_key": marketplace, "account_name": account_name, "seller_id": seller_id, "seller_identifier": seller_id, "status": "pending_authorization"}
+        raw_status = "connected" if credentials else "pending_authorization"
+        rec = {"id": aid, "workspace_id": ws["id"], "marketplace": marketplace, "marketplace_key": marketplace, "account_name": account_name, "seller_id": seller_id, "seller_identifier": seller_id, "status": raw_status, "connection_status": "Connected" if raw_status == "connected" else "Not connected"}
         self.ws_accounts[aid] = rec
         return rec
 
@@ -1248,7 +1269,13 @@ def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
 
     assert client.get("/api/account/me", headers=ws_headers).json()["workspace"]["id"] == ws_id
     assert client.get("/api/platform/admin/me", headers=ws_headers).json()["is_platform_admin"] is False
-    assert client.get("/api/billing", headers=ws_headers).json()["plan"]["code"] == "free"
+    billing = client.get("/api/billing", headers=ws_headers).json()
+    assert billing["plan"]["code"] == "free"
+    assert billing["primary_admin"]["email"] == "studio@catazo.com"
+    assert billing["primary_admin"]["full_name"] == "Studio Owner"
+    assert billing["plans"][0]["monthly_price_paise"] == 0
+    assert "not yet enabled" in billing["plans"][0]["description"].lower()
+    assert billing["entitlements"]["workspaces"] is None
     assert client.get("/api/invoices", headers=ws_headers).json()["invoices"] == []
 
     # Team invite (using frontend marketplace_manager role) & enhanced activity payload
@@ -1308,6 +1335,8 @@ def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
     )
     assert rep_post.status_code == 201
     rep_id = rep_post.json()["report"]["id"]
+    assert rep_post.json()["report"]["file_bytes"] == len(b"PK\x03\x04dummyzip")
+    assert rep_post.json()["report"]["catalog_name"] == "Catazo_Catalog.zip"
     rep_meta = client.get(f"/api/reports/{rep_id}", headers=ws_headers).json()
     assert rep_meta["url"] == f"/api/reports/{rep_id}/download"
     assert client.get(rep_meta["url"], headers=ws_headers).content == b"PK\x03\x04dummyzip"
@@ -1344,8 +1373,127 @@ def test_catazo_v2_workspace_and_catalog_end_to_end(router_client, tmp_path):
     )
     assert acct_resp.status_code == 201
     acct_id = acct_resp.json()["account"]["id"]
+    assert acct_resp.json()["account"]["connection_status"] == "Not connected"
     assert len(client.get("/api/marketplace-accounts", headers=ws_headers).json()["accounts"]) == 1
     assert client.delete(f"/api/marketplace-accounts?id={acct_id}", headers=ws_headers).status_code == 200
+
+
+def test_media_pull_by_product_reuse_and_upload_limits(router_client, monkeypatch):
+    client, _, _, _ = router_client
+
+    reg = client.post(
+        "/auth/register",
+        json={"email": "pull@catazo.com", "password": "pw123456", "full_name": "Pull Owner"},
+    )
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    ws_id = client.post(
+        "/api/account/workspaces/create",
+        headers=headers,
+        json={"full_name": "Pull Owner", "workspace_name": "Pull Studio"},
+    ).json()["workspace"]["id"]
+    ws_headers = {**headers, "X-Workspace-Id": ws_id}
+
+    client.post(
+        "/api/products/import",
+        headers=ws_headers,
+        json={
+            "rows": [
+                {
+                    "sku": "SKU-PULL-1",
+                    "title": "Mint Sneaker",
+                    "primary_image_url": "https://cdn.example.com/mint.png",
+                }
+            ]
+        },
+    )
+    pid = client.get("/api/media/lookup?q=SKU-PULL-1", headers=ws_headers).json()["matches"][0]["product_id"]
+
+    buf = io.BytesIO()
+    Image.new("RGB", (6, 6), color=(10, 180, 140)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    with patch(
+        "workflow.routers.image_generation.download_public_https_image",
+        return_value=(img_bytes, "image/png", ".png"),
+    ) as mock_dl:
+        first = client.post(
+            "/api/media/pull",
+            headers=ws_headers,
+            json={"product_id": pid, "variant_id": pid, "marketplace_key": "myntra"},
+        )
+        assert first.status_code == 201
+        assert first.json()["reused"] is False
+        assert first.json()["asset"]["sku"] == "SKU-PULL-1"
+        assert mock_dl.call_count == 1
+
+        second = client.post(
+            "/api/media/pull",
+            headers=ws_headers,
+            json={"product_id": pid, "variant_id": pid, "marketplace_key": "myntra"},
+        )
+        assert second.status_code == 201
+        assert second.json()["reused"] is True
+        assert second.json()["asset"]["id"] == first.json()["asset"]["id"]
+        assert mock_dl.call_count == 1
+
+    # Exercise enforcement on /api/templates, /api/runs (ready vs raw), and /api/media/upload (>max count)
+    from dataclasses import replace
+    from config import config as live_cfg
+    import workflow.routers.matching as matching_mod
+
+    assert live_cfg.max_template_upload_mb == 20
+    assert live_cfg.max_source_upload_mb == 25
+    assert live_cfg.max_ready_catalog_upload_mb == 12
+    assert live_cfg.max_media_upload_mb == 8
+    assert live_cfg.max_media_upload_count == 8
+
+    small_cfg = replace(
+        matching_mod.config,
+        max_template_upload_mb=1,
+        max_ready_catalog_upload_mb=1,
+        max_source_upload_mb=2,
+        max_media_upload_count=2,
+    )
+    monkeypatch.setattr("workflow.routers.matching.config", small_cfg)
+    monkeypatch.setattr("workflow.routers.image_generation.config", small_cfg)
+
+    over_tpl = client.post(
+        "/api/templates",
+        headers=ws_headers,
+        data={"marketplace_key": "myntra", "category": "Shoes", "template_name": "Big Tpl"},
+        files={"file": ("big.xlsx", b"x" * (1024 * 1024 + 10), "application/octet-stream")},
+    )
+    assert over_tpl.status_code == 400
+    assert "1 MB" in over_tpl.json()["detail"]
+
+    over_ready = client.post(
+        "/api/runs",
+        headers=ws_headers,
+        data={"catalog_name": "Ready Big", "input_type": "marketplace_ready", "marketplace_keys": '["myntra"]'},
+        files={"source_file": ("ready.xlsx", b"x" * (1024 * 1024 + 10), "application/octet-stream")},
+    )
+    assert over_ready.status_code == 400
+    assert "1 MB" in over_ready.json()["detail"]
+
+    under_source = client.post(
+        "/api/runs",
+        headers=ws_headers,
+        data={"catalog_name": "Raw OK", "input_type": "raw_catalog", "marketplace_keys": '["myntra"]'},
+        files={"source_file": ("raw.xlsx", b"x" * (1024 * 1024 + 10), "application/octet-stream")},
+    )
+    assert under_source.status_code == 201
+
+    over_imgs = client.post(
+        "/api/media/upload",
+        headers=ws_headers,
+        files=[
+            ("files", ("a.png", img_bytes, "image/png")),
+            ("files", ("b.png", img_bytes, "image/png")),
+            ("files", ("c.png", img_bytes, "image/png")),
+        ],
+    )
+    assert over_imgs.status_code == 400
+    assert "up to 2 images" in over_imgs.json()["detail"]
 
 
 def test_email_otp_authentication_flow_and_rate_limits(router_client):

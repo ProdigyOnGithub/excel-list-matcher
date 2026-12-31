@@ -4,9 +4,9 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Optional, Tuple
 
-from fastapi import Cookie, Depends, Header, HTTPException, status
+from fastapi import Cookie, Depends, Header, HTTPException, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -60,6 +60,54 @@ def file_digest_and_size(path: Path) -> Tuple[str, int]:
         for chunk in iter(lambda: f.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest(), path.stat().st_size
+
+
+def read_file_obj_with_limit(
+    file_obj: BinaryIO,
+    max_mb: int,
+    label: str = "File",
+) -> bytes:
+    """Read a synchronous file-like object enforcing a byte limit matching frontend rules."""
+    limit_mb = max(1, int(max_mb))
+    max_bytes = limit_mb * 1024 * 1024
+    chunks = []
+    total = 0
+    while True:
+        chunk = file_obj.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{label} exceeds {limit_mb} MB size limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def read_upload_with_limit(
+    upload: UploadFile,
+    max_mb: int,
+    label: str = "File",
+) -> bytes:
+    """Read an async FastAPI UploadFile enforcing a byte limit matching frontend rules."""
+    limit_mb = max(1, int(max_mb))
+    max_bytes = limit_mb * 1024 * 1024
+    chunks = []
+    total = 0
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{label} exceeds {limit_mb} MB size limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @lru_cache(maxsize=1)

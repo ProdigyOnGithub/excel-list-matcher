@@ -125,5 +125,5 @@ def test_api_module_imports_using_config():
     import api
     from config import config
 
-    assert api.app.title == "Excel Matcher API"
+    assert api.app.title == "Catazo API"
     assert api.config.jwt_algorithm == config.jwt_algorithm

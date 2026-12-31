@@ -633,6 +633,18 @@ class DatabaseInterface(ABC):
         """Search workspace SKUs/variants for Media Studio."""
 
     @abstractmethod
+    def resolve_media_pull_target(
+        self,
+        user: UserRecord,
+        product_id: Optional[str] = None,
+        variant_id: Optional[str] = None,
+        marketplace_key: Optional[str] = None,
+        explicit_url: str = "",
+        workspace_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Resolve source image URL and check for an existing pulled asset for a SKU."""
+
+    @abstractmethod
     def create_media_asset(
         self,
         user: UserRecord,

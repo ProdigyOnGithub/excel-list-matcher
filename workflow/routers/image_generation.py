@@ -19,6 +19,7 @@ from workflow.routers.dependencies import (
     get_image_service,
     get_optional_workspace_id,
     raise_workspace_http_error,
+    read_upload_with_limit,
 )
 from workflow.routers.schemas import (
     ApproveSKUImagesRequest,
@@ -349,7 +350,7 @@ def lookup_media_sku(
 @studio_router.post(
     "/media/pull",
     status_code=status.HTTP_201_CREATED,
-    summary="Pull a public image URL into workspace Media Studio storage",
+    summary="Pull a SKU's stored or provided public image URL into workspace Media Studio storage",
 )
 def pull_media_from_url(
     payload: Dict[str, Any] = Body(...),
@@ -357,12 +358,24 @@ def pull_media_from_url(
     workspace_id: Optional[str] = Depends(get_optional_workspace_id),
     db: DatabaseInterface = Depends(get_db_service),
 ):
-    url = str(payload.get("url") or "").strip()
-    if not url:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image URL is required.")
+    explicit_url = str(payload.get("url") or "").strip()
     try:
-        data, content_type, ext = download_public_https_image(url)
-        sku = str(payload.get("sku") or "").strip()
+        target = db.resolve_media_pull_target(
+            user=user,
+            product_id=payload.get("product_id"),
+            variant_id=payload.get("variant_id"),
+            marketplace_key=payload.get("marketplace_key"),
+            explicit_url=explicit_url,
+            workspace_id=workspace_id,
+        )
+        existing = target.get("existing_asset")
+        if existing is not None:
+            return {"asset": existing, "assets": [existing], "reused": True}
+
+        url = target["source_url"]
+        max_bytes = max(1, int(config.max_media_upload_mb)) * 1024 * 1024
+        data, content_type, ext = download_public_https_image(url, max_bytes=max_bytes)
+        sku = str(payload.get("sku") or target.get("sku") or "").strip()
         role = str(payload.get("view_key") or payload.get("role") or "main").strip()
         asset = db.create_media_asset(
             user=user,
@@ -370,15 +383,15 @@ def pull_media_from_url(
             mime_type=content_type,
             image_data=data,
             sku=sku,
-            product_id=payload.get("product_id"),
-            variant_id=payload.get("variant_id"),
+            product_id=target.get("product_id") or payload.get("product_id"),
+            variant_id=target.get("variant_id") or payload.get("variant_id"),
             role=role,
             source="url_pull",
             source_url=url,
             status="approved",
             workspace_id=workspace_id,
         )
-        return {"asset": asset, "assets": [asset]}
+        return {"asset": asset, "assets": [asset], "reused": False}
     except WorkspaceError as exc:
         raise_workspace_http_error(exc)
 
@@ -409,13 +422,22 @@ async def upload_media_assets(
             detail="Upload at least one image file.",
         )
 
+    max_count = max(1, int(config.max_media_upload_count))
+    if len(uploads) > max_count:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"You can upload up to {max_count} images at a time.",
+        )
+
     created = []
     chosen_role = str(view_key or role or "main").strip()
     try:
-        for up in uploads[:8]:
-            raw = await up.read()
-            if len(raw) > 8 * 1024 * 1024:
-                raise WorkspaceError(400, f"{up.filename} exceeds 8 MB size limit.")
+        for up in uploads:
+            raw = await read_upload_with_limit(
+                up,
+                config.max_media_upload_mb,
+                up.filename or "Image",
+            )
             asset = db.create_media_asset(
                 user=user,
                 file_name=up.filename or "upload.jpg",

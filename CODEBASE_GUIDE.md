@@ -32,6 +32,7 @@ Excel-Matcher/
 ├── CHANGELOG_CATAZO_V2_INTEGRATION.md  # Detailed log of Catazo v2 integration & backend consolidation
 ├── CHANGELOG_ROLE_AND_GAP_FIXES.md     # Detailed log of Email OTP, role alignment & serializer fixes
 ├── CODEBASE_GUIDE.md                   # This document
+├── REQUIRED_FEATURES_BY_PRIORITY.md    # Prioritized P0–P4 roadmap of remaining features & fixes
 ├── workflow/                           # All core backend domain packages
 │   ├── __init__.py                     # Top-level re-exports for mapping classes
 │   ├── schemas.py                      # Shared dataclasses, enums, constants, WorkspaceError & image/SKU helpers
@@ -74,7 +75,7 @@ Excel-Matcher/
 ### `api.py` (95 lines)
 Main FastAPI application entry point connecting all API routers and serving the Catazo v2 static frontend.
 - **`async def lifespan(_)`**: FastAPI lifespan context manager. Creates `config.upload_dir` and `config.output_dir`, and initializes the PostgreSQL schema (`get_db_service().init_schema()`) on startup when both `credentials_encryption_key` and `resolved_database_url` are set.
-- **`def create_app(frontend_dir=...)`**: Instantiates `FastAPI(title="Excel Matcher API", lifespan=lifespan)`, mounts all 4 routers (`auth_router`, `matching_router`, `image_generation_router`, `marketplace_router`), registers exception handling, serves HTML entry pages, and mounts `StaticFiles` at `/`.
+- **`def create_app(frontend_dir=...)`**: Instantiates `FastAPI(title="Catazo API", lifespan=lifespan)`, mounts all 4 routers (`auth_router`, `matching_router`, `image_generation_router`, `marketplace_router`), registers exception handling, serves HTML entry pages, and mounts `StaticFiles` at `/`.
   - **`workspace_error_handler(_, exc)`**: Converts any uncaught `WorkspaceError` into a JSON response `{ "detail": exc.message, "error": exc.message }` using `exc.status_code`.
   - **`health_check()` (`GET /health`)**: Returns `{"status": "ok", "env": config.app_env}`.
   - **`serve_login()` (`GET /login`)** & **`serve_login_html()` (`GET /login.html`)**: Returns `frontend/public/login.html`.
@@ -82,9 +83,9 @@ Main FastAPI application entry point connecting all API routers and serving the 
   - **`serve_handoff()` (`GET /handoff`)**: Returns `frontend/public/handoff/index.html`.
   - **`serve_root()` (`GET /`)**: Returns `frontend/public/index.html`.
 
-### `config.py` (212 lines)
+### `config.py` (227 lines)
 Centralized environment-backed configuration using `python-dotenv`.
-- **`class Config`**: Frozen dataclass holding application paths (`app_env`, `upload_dir`, `output_dir`), JWT/bcrypt security (`jwt_secret`, `jwt_algorithm`, `jwt_expire_minutes`, `bcrypt_rounds`), PostgreSQL & Fernet encryption (`database_url`, `postgres_host`, `postgres_port`, `postgres_db`, `postgres_user`, `postgres_password`, `credentials_encryption_key`), AI image settings (`gemini_api_key`, `nano_banana_model`), ImgBB hosting (`imgbb_api_key`, `imgbb_timeout`), Resend SMTP (`resend_api_key`, `resend_smtp_host`, `resend_smtp_port`, `resend_smtp_user`, `resend_from_email`), generic SMTP fallback (`smtp_host`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_use_tls`, `smtp_from_email`, `smtp_from_name`), and OTP policy (`otp_expire_minutes`, `otp_max_attempts`, `otp_resend_cooldown_seconds`).
+- **`class Config`**: Frozen dataclass holding application paths & upload limits (`app_env`, `upload_dir`, `output_dir`, `max_source_upload_mb` = 25, `max_template_upload_mb` = 20, `max_ready_catalog_upload_mb` = 12, `max_media_upload_mb` = 8, `max_media_upload_count` = 8 — matching the frontend's original limits), JWT/bcrypt security (`jwt_secret`, `jwt_algorithm`, `jwt_expire_minutes`, `bcrypt_rounds`), PostgreSQL & Fernet encryption (`database_url`, `postgres_host`, `postgres_port`, `postgres_db`, `postgres_user`, `postgres_password`, `credentials_encryption_key`), AI image settings (`gemini_api_key`, `nano_banana_model`), ImgBB hosting (`imgbb_api_key`, `imgbb_timeout`), Resend SMTP (`resend_api_key`, `resend_smtp_host`, `resend_smtp_port`, `resend_smtp_user`, `resend_from_email`), generic SMTP fallback (`smtp_host`, `smtp_port`, `smtp_user`, `smtp_password`, `smtp_use_tls`, `smtp_from_email`, `smtp_from_name`), and OTP policy (`otp_expire_minutes`, `otp_max_attempts`, `otp_resend_cooldown_seconds`).
   - **`from_env(cls, env_file=..., override=...)`**: Loads `.env` if present and parses environment variables with typed `_env`, `_env_int`, and `_env_bool` helpers.
   - **`resolved_database_url` (property)**: Returns explicit `database_url` or builds a URL-encoded `postgresql+psycopg2://` DSN from `postgres_*` fields.
   - **`validate_required(self, fields=...)`**: Raises `ValueError` listing any empty required config keys.
@@ -93,10 +94,10 @@ Centralized environment-backed configuration using `python-dotenv`.
 - **`def get_config(env_file=..., override=...)`**: Returns a freshly parsed `Config` instance (used across modules so tests can monkeypatch cleanly).
 
 ### Supporting Root Files
-- **`.env` / `.env.example`**: Actual local secrets (git-ignored) and the checked-in placeholder template including PostgreSQL, JWT, Fernet, Gemini, ImgBB, and Resend SMTP/OTP keys.
+- **`.env` / `.env.example`**: Actual local secrets (git-ignored) and the checked-in placeholder template including upload limit defaults (`MAX_*_UPLOAD_MB`, `MAX_MEDIA_UPLOAD_COUNT`), PostgreSQL, JWT, Fernet, Gemini, ImgBB, and Resend SMTP/OTP keys.
 - **`requirements.txt`**: Python dependencies (`fastapi`, `uvicorn[standard]`, `python-jose[cryptography]`, `python-dotenv`, `SQLAlchemy`, `psycopg2-binary`, `bcrypt`, `cryptography`, `pandas`, `openpyxl`, `python-multipart`, `google-genai`, `pillow`).
 - **`.gitignore`**: Excludes `venv/`, `__pycache__/`, `*.py[cod]`, `.pytest_cache/`, `.env`, `*.db`, and generated runtime folders under `outputs/` and `uploads/`.
-- **`CHANGELOG_CATAZO_V2_INTEGRATION.md`** & **`CHANGELOG_ROLE_AND_GAP_FIXES.md`**: Historical change logs documenting prior milestones.
+- **`CHANGELOG_CATAZO_V2_INTEGRATION.md`**, **`CHANGELOG_ROLE_AND_GAP_FIXES.md`** & **`REQUIRED_FEATURES_BY_PRIORITY.md`**: Historical change logs documenting prior milestones plus the prioritized P0–P4 feature/fix checklist.
 
 ---
 
@@ -197,7 +198,7 @@ Defines `Base`, `PG_JSONB` (`JSON().with_variant(JSONB(), "postgresql")`), share
   - `MarketplaceAccountModel` (`marketplace_accounts`): Workspace seller accounts with optional Fernet-encrypted credentials.
   - `ReportExportModel` (`report_exports`): Archived ZIP/workbook export reports stored in DB + disk mirror.
 
-### `workflow/database/interface.py` (734 lines)
+### `workflow/database/interface.py` (746 lines)
 Defines the storage-agnostic abstract contract **`DatabaseInterface(ABC)`** (implemented by `PostgresDatabase` in production and `InMemoryDatabase` in router tests), covering:
 - **Lifecycle:** `init_schema`, `health_check`.
 - **Users & Auth:** `create_user`, `authenticate_user`, `get_user_by_id`, `get_user_by_email`, `create_auth_otp`, `verify_and_consume_auth_otp`, `get_or_create_email_user`.
@@ -206,9 +207,9 @@ Defines the storage-agnostic abstract contract **`DatabaseInterface(ABC)`** (imp
 - **Staged & Published SKU Images:** `create_staged_image_batch`, `get_staged_image_batch`, `update_staged_image_batch_status`, `save_generated_sku_images`, `get_generated_sku_images`, `list_generated_sku_images`.
 - **Multi-Workspace, Team & Activity:** `list_user_workspaces`, `create_workspace`, `get_workspace_context`, `list_workspace_team`, `invite_workspace_member`, `update_workspace_member`, `remove_workspace_member`, `list_workspace_activity`, `record_workspace_activity`.
 - **Workspace Catalog, Templates, Versions, Products & Reports:** `list_workspace_templates`, `save_workspace_template`, `get_workspace_template_file`, `update_workspace_template`, `delete_workspace_template`, `list_catalog_runs`, `create_catalog_run`, `get_catalog_run`, `update_catalog_run`, `list_catalog_versions`, `create_catalog_version`, `get_latest_catalog_version_file`, `list_workspace_products`, `import_workspace_products`, `list_report_exports`, `create_report_export`, `get_report_export`, `delete_report_export`.
-- **Workspace Media Studio & Seller Accounts:** `get_media_summary`, `list_media_assets`, `lookup_media_targets`, `create_media_asset`, `get_media_asset`, `review_media_assets`, `assign_media_assets`, `list_workspace_marketplace_accounts`, `save_workspace_marketplace_account`, `delete_workspace_marketplace_account`.
+- **Workspace Media Studio & Seller Accounts:** `get_media_summary`, `list_media_assets`, `lookup_media_targets`, `resolve_media_pull_target`, `create_media_asset`, `get_media_asset`, `review_media_assets`, `assign_media_assets`, `list_workspace_marketplace_accounts`, `save_workspace_marketplace_account`, `delete_workspace_marketplace_account`.
 
-### `workflow/database/postgres.py` (3808 lines)
+### `workflow/database/postgres.py` (3889 lines)
 Concrete PostgreSQL implementation **`PostgresDatabase(DatabaseInterface)`** using SQLAlchemy, `bcrypt`, and `Fernet` symmetric encryption. Reuses `_utc_now` from `orm_models.py`.
 - **Connection & Security Helpers:**
   - `__init__(...)`: Validates PostgreSQL DSN, creates SQLAlchemy engine/sessionmaker (or accepts injected mocks), initializes `Fernet` cipher and bcrypt rounds.
@@ -223,7 +224,7 @@ Concrete PostgreSQL implementation **`PostgresDatabase(DatabaseInterface)`** usi
   - `health_check()`: Runs `SELECT 1`.
 - **Record Mappers & Domain Helpers:**
   - Legacy dataclasses: `_to_user_record`, `_to_template_record`, `_to_mapping_profile_record`, `_to_raw_file_record`, `_to_processed_file_record`, `_to_job_log_record`, `_to_marketplace_account_record`, `_to_marketplace_upload_record`, `_to_staged_image_batch`, `_to_generated_sku_image_record`.
-  - Catazo JSON serializers: `_iso`, `_valid_uuid`, `_normalize_marketplace_keys`, `_safe_float`, `_safe_int`, `_parse_date_range`, `_marketplace_label`, `_to_workspace_dict`, `_to_member_dict`, `_to_activity_dict`, `_to_ws_template_dict` (includes `file_bytes`, `data_start_row`, `marketplace_label`, `active`), `_to_run_dict` (includes `source_bytes`, `indexed_product_count`), `_to_version_dict` (includes `file_bytes`), `_to_media_dict`, `_to_report_dict`, `_to_ws_account_dict`, `_ensure_utc`.
+  - Catazo JSON serializers: `_iso`, `_valid_uuid`, `_normalize_marketplace_keys`, `_safe_float`, `_safe_int`, `_parse_date_range`, `_marketplace_label`, `_connection_status_label`, `_to_workspace_dict`, `_to_member_dict`, `_to_activity_dict`, `_to_ws_template_dict` (includes `file_bytes`, `data_start_row`, `marketplace_label`, `active`), `_to_run_dict` (includes `source_bytes`, `indexed_product_count`), `_to_version_dict` (includes `file_bytes`), `_to_media_dict`, `_to_report_dict` (includes `file_bytes` & `catalog_name` matching `billing.js`), `_to_ws_account_dict` (includes `connection_status` mapped to `"Connected"` / `"Not connected"` / `"Connection error"` matching `catalog-workspace-v7.js`), `_ensure_utc`.
 - **Workspace Access Control Helpers:**
   - `_activate_pending_invites(db, user)`: Auto-activates `"pending"` / `"invited"` memberships matching the signed-in user's email and records `teammate_joined`.
   - `_resolve_workspace_member(db, user, workspace_id)`: Validates optional `X-Workspace-Id` membership or picks the user's first active workspace.
@@ -235,7 +236,7 @@ Concrete PostgreSQL implementation **`PostgresDatabase(DatabaseInterface)`** usi
   - `save_workspace_template`, `get_workspace_template_file`, `update_workspace_template`, `delete_workspace_template`, `create_catalog_run` (stores `source_bytes` and initial v1 workbook), `list_catalog_runs` (with date-range `summary=1` KPI/timeline aggregation), `update_catalog_run`, `create_catalog_version`, `get_latest_catalog_version_file` (base64 export).
   - `list_workspace_products` (enriches `product_id`, `listing_id`, `listing_status`, `sku_list`, `sku_count`, `image_count`, `approved_image_count`, `pending_image_count`, `seller_account_label`, `template_category`), `import_workspace_products` (upserts products, variants, listings & updates `indexed_product_count`).
   - `create_report_export`, `list_report_exports`, `get_report_export`, `delete_report_export`.
-  - `get_media_summary`, `list_media_assets` (supports `product_id`, `run_id`, `unassigned`, `status_filter`), `lookup_media_targets` (includes `source_image_url`), `create_media_asset`, `get_media_asset`, `review_media_assets` (allows `reviewer` role within assigned marketplaces), `assign_media_assets`.
+  - `get_media_summary`, `list_media_assets` (supports `product_id`, `run_id`, `unassigned`, `status_filter`), `lookup_media_targets` (includes `source_image_url`), `resolve_media_pull_target` (resolves a SKU's `primary_image_url` / `attributes.image_urls[0]` when `url` is omitted, checks role/marketplace access, and returns any existing pulled/uploaded asset for reuse), `create_media_asset`, `get_media_asset`, `review_media_assets` (allows `reviewer` role within assigned marketplaces), `assign_media_assets`.
   - `list_workspace_marketplace_accounts`, `save_workspace_marketplace_account` (Fernet-encrypted credentials), `delete_workspace_marketplace_account`.
 - **Email OTP Auth Persistence:**
   - `create_auth_otp`: Enforces resend cooldown (`429`), invalidates stale active OTPs for `(email, purpose)`, and inserts hashed OTP.
@@ -343,12 +344,13 @@ Exports `MarketplaceUploader`, `MarketplaceUploaderFactory`, `AmazonMarketplaceU
 ### `workflow/routers/__init__.py` (40 lines)
 Exports all 4 routers (`auth_router`, `matching_router`, `image_generation_router`, `marketplace_router`), `MailProvider`, `ResendMailProvider`, and shared dependencies.
 
-### `workflow/routers/dependencies.py` (183 lines)
-Shared FastAPI dependencies, auth helpers, and file hashing utility.
+### `workflow/routers/dependencies.py` (231 lines)
+Shared FastAPI dependencies, auth helpers, file hashing, and upload size-limit readers.
 - **`get_db_service()`**: Cached `PostgresDatabase` singleton (overrideable in tests).
 - **`get_optional_workspace_id(x_workspace_id)`**: Extracts optional `X-Workspace-Id` request header.
 - **`raise_workspace_http_error(exc)`**: Converts `WorkspaceError` to FastAPI `HTTPException`.
 - **`file_digest_and_size(path)`**: Shared helper computing `(sha256_hex, size_bytes)` for both `matching.py` and `image_generation.py`.
+- **`read_file_obj_with_limit(file_obj, max_mb, label=...)`** & **`async read_upload_with_limit(upload, max_mb, label=...)`**: Chunked sync/async upload readers enforcing configured MB caps with HTTP `400` errors.
 - **`get_email_sender()`**: Cached `MailProvider` singleton returning `ResendMailProvider()`.
 - **`get_template_parser()`**, **`get_mapping_suggester()`**, **`get_mapping_engine()`**, **`get_image_service()`**: Lazy cached domain service singletons.
 - **`create_access_token(subject, extra_claims=..., expires_minutes=...)`**: Signs JWT tokens using `config.jwt_secret` and `config.jwt_algorithm`.
@@ -361,7 +363,7 @@ Pydantic request/response models for OpenAPI docs and request validation:
 - **Image Pipeline:** `SKUImageOptionResponse`, `GenerateSKUImagesRequest`, `StagedSKUImagesResponse`, `ApproveSKUImagesRequest`, `ApproveSKUImagesResponse`, `GeneratedSKUImageResponse`.
 - **Marketplace:** `CredentialFieldResponse`, `MarketplaceInfoResponse`, `SaveMarketplaceCredentialsRequest`, `MarketplaceAccountResponse`, `MarketplaceUploadRequest`, `MarketplaceUploadResponse`.
 
-### `workflow/routers/auth.py` (542 lines)
+### `workflow/routers/auth.py` (575 lines)
 Combines `auth_routes` (`/auth/*`) and `account_routes` (`/api/*`) onto `router`.
 - **Internal Helpers:** `_to_user_response`, `_set_auth_cookie` (sets `HttpOnly`, `SameSite=lax` cookie), `_otp_hmac_key`, `_hash_otp_code`.
 - **Auth Routes (`/auth/*`):**
@@ -374,10 +376,10 @@ Combines `auth_routes` (`/auth/*`) and `account_routes` (`/api/*`) onto `router`
   - `GET /api/account/workspaces` (`list_account_workspaces`), `POST /api/account/workspaces/create` (`create_account_workspace`), `GET /api/account/me` (`get_account_me`), `POST /api/account/bootstrap` (`bootstrap_account`).
   - `GET /api/team` (`list_team`), `POST /api/team` (`invite_team_member` — also emails invites via `MailProvider.send_invite`), `PATCH /api/team` (`update_team_member`), `DELETE /api/team` (`remove_team_member`).
   - `GET /api/activity` (`get_workspace_activity` — supports `q`, `from`, `to`, `page`, `page_size`, `limit`, `action`), `POST /api/activity` (`post_workspace_activity`).
-  - `GET /api/platform/admin/me` (`get_platform_admin_me`), `GET /api/billing` (`get_workspace_billing` — real workspace report/usage overview on Freemium plan), `GET /api/invoices` (`list_workspace_invoices`).
+  - `GET /api/platform/admin/me` (`get_platform_admin_me`), `GET /api/billing` (`get_workspace_billing` — real workspace report/usage overview on Freemium beta plan, including `primary_admin`, `monthly_price_paise`, `entitlements.workspaces`, and explicit beta `description` noting paid plans/quotas are not yet enabled), `GET /api/invoices` (`list_workspace_invoices`).
 
-### `workflow/routers/matching.py` (1083 lines)
-Handles both the core variable-template API and Catazo workspace catalog/report APIs.
+### `workflow/routers/matching.py` (1106 lines)
+Handles both the core variable-template API and Catazo workspace catalog/report APIs, enforcing frontend-aligned upload caps (`20 MB` templates, `25 MB` raw/source & versions, `12 MB` `marketplace_ready` runs).
 - **Helpers:** `_unique_path`, `_to_template_response`, `_to_raw_file_response`, `_to_mapping_response`, `_to_processed_file_response`, `_json_or_default`, `_inspect_uploaded_template` (uses `TemplateParser.parse(..., header_row=...)` for `.xlsx`/`.xlsm` and `pandas.read_csv` for `.csv`).
 - **Core Mapping Routes:** `POST /templates`, `GET /templates`, `GET /templates/{template_id}`, `DELETE /templates/{template_id}`, `GET /raw-files`, `GET /raw-files/{raw_file_id}`, `POST /mappings/suggest`, `POST /mappings`, `PUT /mappings/{profile_id}`, `GET /mappings`, `GET /mappings/{profile_id}`, `POST /process`, `GET /processed-files`, `GET /processed-files/{file_id}/lineage`, `GET /processed-files/{file_id}/download`.
 - **Workspace Catalog Routes (`/api/*`):**
@@ -387,11 +389,11 @@ Handles both the core variable-template API and Catazo workspace catalog/report 
   - `GET /api/products`, `POST /api/products/import`.
   - `GET/POST /api/reports`, `GET/DELETE /api/reports/{report_id}`, `GET /api/reports/{report_id}/download`.
 
-### `workflow/routers/image_generation.py` (560 lines)
+### `workflow/routers/image_generation.py` (582 lines)
 Combines `images_router` (`/images/*`) and `studio_router` (`/api/*`) onto `router`.
 - **Helper:** `_resolve_processed_file` (validates DB ownership or ensures file path stays inside `config.output_dir`).
 - **Processed-File AI Angle Routes (`/images/*`):** `GET /images/sku/{sku_id}`, `POST /images/generate`, `GET /images/batches/{batch_id}/previews/{angle}`, `POST /images/approve`.
-- **Workspace Media Studio & Proxy Routes (`/api/*`):** `GET /api/media` (`summary=1`, `product_id`, `run_id`, `unassigned`, `status`), `GET /api/media/lookup` (returns `source_image_url`), `POST /api/media/pull` (SSRF-checked URL fetch), `POST /api/media/upload`, `POST /api/media/generate` (calls `service.pipeline.generator.generate_angle`), `POST /api/media/review`, `POST /api/media/assign`, `GET /api/media/files/{asset_id}`, `GET /api/image-proxy`.
+- **Workspace Media Studio & Proxy Routes (`/api/*`):** `GET /api/media` (`summary=1`, `product_id`, `run_id`, `unassigned`, `status`), `GET /api/media/lookup` (returns `source_image_url`), `POST /api/media/pull` (resolves SKU's stored URL via `resolve_media_pull_target` when `url` is omitted, reuses existing pulled/uploaded asset with `reused: true`, and enforces `config.max_media_upload_mb` via SSRF-checked fetch), `POST /api/media/upload` (enforces `max_media_upload_count` = 8 images and `max_media_upload_mb` = 8 MB each), `POST /api/media/generate` (calls `service.pipeline.generator.generate_angle`), `POST /api/media/review`, `POST /api/media/assign`, `GET /api/media/files/{asset_id}`, `GET /api/image-proxy`.
 
 ### `workflow/routers/marketplace.py` (353 lines)
 Combines `mp_router` (`/marketplaces/*`) and `ws_accounts_router` (`/api/*`) onto `router`.
@@ -439,17 +441,17 @@ The Catazo UI uses a layered vanilla JS architecture loaded sequentially by `ind
 
 ## 10. `tests/` — Automated Test Suite
 
-40 automated tests covering configuration, database DDL/security/roles/OTP, mail providers, AI image pipeline, mapping engine, and end-to-end FastAPI routers.
+42 automated tests covering configuration, database DDL/security/roles/OTP/serializers, mail providers, AI image pipeline, mapping engine, and end-to-end FastAPI routers.
 
 - **`tests/test_config.py` (129 lines)** — 5 tests:
-  - `test_config_loads_values_automatically_from_env_file`, `test_resolved_database_url_builds_from_postgres_parts`, `test_config_masks_secrets_and_validates_required` (checks `resend_api_key`, `smtp_password`, `gemini_api_key` masking), `test_database_module_imports_using_config`, `test_api_module_imports_using_config`.
-- **`tests/test_database.py` (796 lines)** — helper `_make_fake_db` + 12 tests:
-  - `test_postgres_database_implements_interface_and_rejects_non_postgres`, `test_all_ten_orm_tables_compile_valid_postgresql_ddl`, `test_mapping_spec_json_roundtrip`, `test_bcrypt_password_hashing_and_fernet_credential_encryption`, `test_create_and_authenticate_user_with_mock_session`, `test_update_mapping_profile_creates_new_version_row`, `test_soft_delete_template_ownership_job_update_and_staged_batches`, `test_save_template_processed_file_credentials_batches_and_sku_images`, `test_orm_metadata_contains_all_22_tables_and_workspace_methods` (verifies all 23 ORM tables including `auth_otp_codes`), `test_postgres_auth_otp_lifecycle_cooldown_and_single_use`, `test_postgres_team_roles_soft_deactivate_reinvite_and_reviewer_scope`, `test_lookup_media_targets_returns_source_image_url`.
+  - `test_config_loads_values_automatically_from_env_file`, `test_resolved_database_url_builds_from_postgres_parts`, `test_config_masks_secrets_and_validates_required` (checks `resend_api_key`, `smtp_password`, `gemini_api_key` masking), `test_database_module_imports_using_config`, `test_api_module_imports_using_config` (verifies `"Catazo API"` title).
+- **`tests/test_database.py` (925 lines)** — helper `_make_fake_db` + 13 tests:
+  - `test_postgres_database_implements_interface_and_rejects_non_postgres`, `test_all_ten_orm_tables_compile_valid_postgresql_ddl`, `test_mapping_spec_json_roundtrip`, `test_bcrypt_password_hashing_and_fernet_credential_encryption`, `test_create_and_authenticate_user_with_mock_session`, `test_update_mapping_profile_creates_new_version_row`, `test_soft_delete_template_ownership_job_update_and_staged_batches`, `test_save_template_processed_file_credentials_batches_and_sku_images`, `test_orm_metadata_contains_all_22_tables_and_workspace_methods` (verifies all 23 ORM tables including `auth_otp_codes`), `test_postgres_auth_otp_lifecycle_cooldown_and_single_use`, `test_postgres_team_roles_soft_deactivate_reinvite_and_reviewer_scope`, `test_lookup_media_targets_returns_source_image_url`, `test_serializers_and_resolve_media_pull_target`.
 - **`tests/test_image_pipeline.py` (344 lines)** — helpers (`_make_png_bytes`, `FakeImageGenerator`, `FakeImageHost`, `_FakeHTTPResponse`) + 10 tests:
   - `test_ai_generation_decoupled_from_transform_types`, `test_imgbb_host_requires_api_key`, `test_imgbb_host_uploads_pil_image`, `test_nano_banana_implements_image_generator_in_memory`, `test_pipeline_requires_explicit_angles_no_fallback_and_max_4`, `test_pipeline_two_stage_generate_then_publish_only_approved`, `test_sku_service_reads_from_processed_file_stages_and_updates_same_file`, `test_sku_service_supports_custom_variable_processed_file_mapping`, `test_marketplace_uploader_factory_and_schemas`, `test_local_disk_host_and_process_image`.
 - **`tests/test_mail.py` (76 lines)** — 2 tests:
   - `test_resend_provider_implements_mail_provider_and_sends_otp_via_starttls`, `test_resend_provider_uses_ssl_on_port_465_and_handles_missing_key`.
 - **`tests/test_mapping_engine.py` (259 lines)** — 7 tests:
   - `test_transform_types_are_simplified_to_direct_uuid_and_constant`, `test_detect_image_columns_avoids_false_positives`, `test_direct_mapping_rejects_multi_column_sum_or_concat`, `test_template_with_multiple_image_columns_requires_at_least_one_mapped`, `test_engine_generates_unique_uuid_skus_clones_multi_row_template_and_maps_one_to_one`, `test_engine_handles_nullable_int64_and_nat_dates_cleanly`, `test_suggester_prefers_image_column_containing_real_urls`.
-- **`tests/test_routers.py` (1398 lines)** — `InMemoryDatabase` (full in-memory `DatabaseInterface` implementation), test doubles (`_FakeGenerator`, `_FakeHost`, `_FakeResponse`, `_StubMockUploader`, `_FakeMailer(MailProvider)`), `_excel_bytes`, `router_client` fixture + 4 tests:
-  - `test_full_router_flow_auth_matching_images_lineage_and_marketplace`, `test_router_error_handling_for_invalid_files_and_missing_mapping_profile`, `test_catazo_v2_workspace_and_catalog_end_to_end`, `test_email_otp_authentication_flow_and_rate_limits`.
+- **`tests/test_routers.py` (1546 lines)** — `InMemoryDatabase` (full in-memory `DatabaseInterface` implementation including `resolve_media_pull_target`), test doubles (`_FakeGenerator`, `_FakeHost`, `_FakeResponse`, `_StubMockUploader`, `_FakeMailer(MailProvider)`), `_excel_bytes`, `router_client` fixture + 5 tests:
+  - `test_full_router_flow_auth_matching_images_lineage_and_marketplace`, `test_router_error_handling_for_invalid_files_and_missing_mapping_profile`, `test_catazo_v2_workspace_and_catalog_end_to_end`, `test_media_pull_by_product_reuse_and_upload_limits`, `test_email_otp_authentication_flow_and_rate_limits`.

@@ -475,10 +475,41 @@ def get_workspace_billing(
             "marketplaces": None,
             "team_seats": None,
             "storage_gb": None,
+            "workspaces": None,
         }
+        owner_email = str(ctx["workspace"].get("owner_email") or "").strip()
+        owner_user = db.get_user_by_email(owner_email) if owner_email else None
+        primary_admin = {
+            "full_name": (
+                (owner_user.full_name if owner_user and owner_user.full_name else "")
+                or (
+                    ctx["member"].get("full_name")
+                    if ctx["member"]["role"] == "owner"
+                    else ""
+                )
+                or "Workspace Owner"
+            ),
+            "email": owner_email
+            or (
+                ctx["member"].get("email")
+                if ctx["member"]["role"] == "owner"
+                else ""
+            ),
+        }
+        beta_plan_description = (
+            "Controlled beta workspace plan. Paid plan pricing, payment collection, "
+            "and numeric usage quotas are not yet enabled."
+        )
         return {
             "is_owner": ctx["member"]["role"] == "owner",
-            "plan": {"code": "free", "name": "Freemium", "price_paise": 0},
+            "primary_admin": primary_admin,
+            "plan": {
+                "code": "free",
+                "name": "Freemium",
+                "price_paise": 0,
+                "monthly_price_paise": 0,
+                "description": beta_plan_description,
+            },
             "subscription": {
                 "subscription_status": "active",
                 "current_period_end": next_month.isoformat(),
@@ -504,6 +535,8 @@ def get_workspace_billing(
                     "plan_code": "free",
                     "name": "Freemium",
                     "price_paise": 0,
+                    "monthly_price_paise": 0,
+                    "description": beta_plan_description,
                     "is_public": True,
                     "is_active": True,
                     "entitlements": entitlements,

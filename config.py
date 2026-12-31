@@ -27,6 +27,11 @@ class Config:
     app_env: str = "development"
     upload_dir: Path = BASE_DIR / "uploads"
     output_dir: Path = BASE_DIR / "outputs"
+    max_source_upload_mb: int = 25
+    max_template_upload_mb: int = 20
+    max_ready_catalog_upload_mb: int = 12
+    max_media_upload_mb: int = 8
+    max_media_upload_count: int = 8
 
     # --- JWT & User Authentication ---
     jwt_secret: str = ""
@@ -104,6 +109,11 @@ class Config:
             app_env=_env("APP_ENV", "development"),
             upload_dir=Path(_env("UPLOAD_DIR", str(BASE_DIR / "uploads"))),
             output_dir=Path(_env("OUTPUT_DIR", str(BASE_DIR / "outputs"))),
+            max_source_upload_mb=_env_int("MAX_SOURCE_UPLOAD_MB", 25),
+            max_template_upload_mb=_env_int("MAX_TEMPLATE_UPLOAD_MB", 20),
+            max_ready_catalog_upload_mb=_env_int("MAX_READY_CATALOG_UPLOAD_MB", 12),
+            max_media_upload_mb=_env_int("MAX_MEDIA_UPLOAD_MB", 8),
+            max_media_upload_count=_env_int("MAX_MEDIA_UPLOAD_COUNT", 8),
             jwt_secret=_env("JWT_SECRET"),
             jwt_algorithm=_env("JWT_ALGORITHM", "HS256"),
             jwt_expire_minutes=_env_int("JWT_EXPIRE_MINUTES", 60),
@@ -168,6 +178,11 @@ class Config:
             "app_env": self.app_env,
             "upload_dir": str(self.upload_dir),
             "output_dir": str(self.output_dir),
+            "max_source_upload_mb": self.max_source_upload_mb,
+            "max_template_upload_mb": self.max_template_upload_mb,
+            "max_ready_catalog_upload_mb": self.max_ready_catalog_upload_mb,
+            "max_media_upload_mb": self.max_media_upload_mb,
+            "max_media_upload_count": self.max_media_upload_count,
             "jwt_algorithm": self.jwt_algorithm,
             "jwt_expire_minutes": self.jwt_expire_minutes,
             "jwt_secret": _MASK if self.jwt_secret else "",
